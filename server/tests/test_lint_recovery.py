@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from server.lint_recovery import LintValidationGuard, diagnose_lint_failure
 from server.server import CodexTaskRunner, Database, build_task_workspace, load_settings, utc_now_iso
+from server.startup_validation import STARTUP_TEST_CLASS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +62,7 @@ class LintDiagnosticTests(unittest.TestCase):
             self.assertEqual(0, load_settings().lint_recovery_max_attempts)
 
 
-class LintRecoveryPipelineTests(unittest.TestCase):
+class RecoveryPipelineFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -91,6 +92,8 @@ class LintRecoveryPipelineTests(unittest.TestCase):
         self.commands = []
         self.repair_prompts = []
         self.lint_results = []
+        self.startup_results = []
+        self.emit_startup_report = True
         self.repair_action = None
         self.repair_exit = (0, False)
         for target, kwargs in (
@@ -109,6 +112,16 @@ class LintRecoveryPipelineTests(unittest.TestCase):
 
     def command(self, args, *, cwd, env, log_path, task_id, timeout_seconds=None):
         self.commands.append((args[1], timeout_seconds))
+        if args[1] == ":app:testReleaseUnitTest":
+            code, timed_out, output = self.startup_results.pop(0) if self.startup_results else (0, False, "startup passed")
+            with log_path.open("a") as log:
+                log.write(output)
+            if code == 0 and self.emit_startup_report:
+                report = self.project / f"app/build/test-results/testReleaseUnitTest/TEST-{STARTUP_TEST_CLASS}.xml"
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text('<testsuite tests="2" failures="0" errors="0" skipped="0">'
+                                  '<testcase name="launcherInitializesAndDisplays"/><testcase name="launcherRestoresAfterRecreation"/></testsuite>')
+            return code, timed_out, .1
         if args[1] == ":app:assembleRelease":
             apk = self.project / "app/build/outputs/apk/release/app-release.apk"
             apk.parent.mkdir(parents=True, exist_ok=True)
@@ -134,11 +147,13 @@ class LintRecoveryPipelineTests(unittest.TestCase):
         self.runner.attempt_server_side_build(self.task["task_id"], self.workspace, self.result_path, 0)
         return json.loads(self.result_path.read_text())
 
+
+class LintRecoveryPipelineTests(RecoveryPipelineFixture):
     def test_success_after_first_repair_rechecks_lint_then_builds_release(self):
         result = self.build([(1, False, ERROR_A), (0, False, "BUILD SUCCESSFUL")])
         self.assertEqual("success", result["status"])
         self.assertEqual("recovered", result["lint_recovery"]["stop_reason"])
-        self.assertEqual([":app:lintDebug", ":app:lintDebug", ":app:assembleRelease"], [c[0] for c in self.commands])
+        self.assertEqual([":app:lintDebug", ":app:lintDebug", ":app:testReleaseUnitTest", ":app:assembleRelease"], [c[0] for c in self.commands])
         self.assertIn("원래 요청과 기능", self.repair_prompts[0])
         self.assertIn("카운터", self.repair_prompts[0])
         self.assertEqual([], result["known_limitations"])
@@ -168,9 +183,11 @@ class LintRecoveryPipelineTests(unittest.TestCase):
         self.assertEqual("environment", result["lint_recovery"]["stop_reason"])
         self.mock_repair.assert_not_called()
 
-    def test_unknown_error_does_not_invoke_codex(self):
-        self.build([(1, False, "unclassified failure")])
-        self.mock_repair.assert_not_called()
+    def test_unknown_error_is_investigated_without_blind_retries(self):
+        result = self.build([(1, False, "unclassified failure")])
+        self.assertEqual(1, self.mock_repair.call_count)
+        self.assertEqual("unknown", result["build_recovery"]["stop_reason"])
+        self.assertEqual(1, len(self.commands))
 
     def test_initial_timeout_does_not_invoke_codex(self):
         result = self.build([(1, True, ERROR_A)])
@@ -235,7 +252,7 @@ class LintRecoveryPipelineTests(unittest.TestCase):
         self.assertEqual("Failed", task["status"])
         self.assertEqual(25, task["input_tokens"])
         self.assertEqual(8, task["output_tokens"])
-        events = [event for event in self.db.list_events(self.task["task_id"]) if event["event_type"] == "lint_repair_output"]
+        events = [event for event in self.db.list_events(self.task["task_id"]) if event["event_type"] == "build_repair_output"]
         self.assertEqual(2, len(events))
         for record in result["lint_recovery"]["attempts"]:
             self.assertTrue((self.workspace / record["stdout_path"]).is_file())

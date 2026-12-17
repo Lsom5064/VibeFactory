@@ -350,7 +350,7 @@ class NativeBuildPipelineTests(unittest.TestCase):
             runner = CodexTaskRunner(settings, database)
             result_path = workspace_path / ".codex_result/task_result.json"
 
-            with patch.object(runner, "run_logged_command") as build_command:
+            with patch.object(runner, "run_logged_command") as build_command, patch.object(runner, "run_codex", return_value=(1, False)):
                 runner.attempt_server_side_build(
                     task["task_id"], workspace_path, result_path, codex_exit_code=0
                 )

@@ -2,6 +2,8 @@ package kr.ac.kangwon.hai.generated
 
 import android.content.Context
 import android.content.Intent
+import android.app.BroadcastOptions
+import android.os.Build
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -52,7 +54,14 @@ object VibeCrashReporter {
                 putExtra("stack_trace", stackTrace)
                 putExtra("report_kind", reportKind)
             }
-            context.sendBroadcast(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // The host verifies sentFromPackage on Android 14+. Android
+                // conceals it unless the broadcaster explicitly shares identity.
+                val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+                context.sendBroadcast(intent, null, options.toBundle())
+            } else {
+                context.sendBroadcast(intent)
+            }
         }.onFailure {
             Log.w(TAG, "Crash report delivery failed", it)
         }

@@ -181,6 +181,8 @@ class AndroidXmlDocument private constructor(
 
     companion object {
         val SUPPORTED_TAGS = setOf(
+            "RelativeLayout", "HorizontalScrollView", "TableLayout", "TableRow", "GridLayout",
+            "RadioGroup", "SeekBar", "RatingBar",
             "ConstraintLayout",
             "CoordinatorLayout",
             "LinearLayout",

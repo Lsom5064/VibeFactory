@@ -40,6 +40,7 @@ REQUIRED_ROUTES = {
     ("POST", "/tasks/{task_id}/revisions/{revision_label}/branch"),
     ("POST", "/tasks/{task_id}/runtime-error"),
     ("GET", "/download/{task_id}"),
+    ("GET", "/tasks/{task_id}/apk-download-status"),
     ("POST", "/apps/{task_id}/llm/respond"),
     ("GET", "/apps/{task_id}/data/{collection}"),
     ("POST", "/apps/{task_id}/data/{collection}"),

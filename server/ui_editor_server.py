@@ -25,6 +25,12 @@ except ImportError:
     )
 
 
+try:
+    from .ui_preview_metadata import infer_preview_view_classes
+except ImportError:
+    from ui_preview_metadata import infer_preview_view_classes
+
+
 REVISION_LABEL_PATTERN = re.compile(r"^rev_\d{4}$")
 LAYOUT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 LAYOUT_CONFIGURATION_PATTERN = re.compile(r"^layout(?:-[A-Za-z0-9]+)*$")
@@ -317,12 +323,14 @@ def infer_layout_preview_hints(
     preview_children: dict[tuple[str, str], dict[str, Any]] = {}
     dynamic_text_ids: set[str] = set()
     conditional_empty_ids: set[str] = set()
+    preview_sources: list[str] = []
     source_root = (project_root / "app" / "src" / "main").resolve()
     if not source_root.is_dir() or not is_within(source_root, project_root.resolve()):
         return {
             "preview_children": [],
             "preview_dynamic_text_view_ids": [],
             "preview_hidden_view_ids": [],
+            "preview_view_classes": {},
         }
 
     inflate_pattern = re.compile(
@@ -340,6 +348,7 @@ def infer_layout_preview_hints(
         if source_file.stat().st_size > 2 * 1024 * 1024:
             continue
         source = source_file.read_text(encoding="utf-8", errors="replace")
+        preview_sources.append(source)
         for item_layout, container_id in inflate_pattern.findall(source):
             if container_id not in layout_ids:
                 continue
@@ -354,6 +363,7 @@ def infer_layout_preview_hints(
         conditional_empty_ids.update(item for item in empty_visibility_pattern.findall(source) if item in layout_ids)
 
     return {
+        "preview_view_classes": infer_preview_view_classes(preview_sources),
         "preview_children": list(preview_children.values()),
         "preview_dynamic_text_view_ids": sorted(dynamic_text_ids),
         "preview_hidden_view_ids": sorted(conditional_empty_ids) if preview_children else [],

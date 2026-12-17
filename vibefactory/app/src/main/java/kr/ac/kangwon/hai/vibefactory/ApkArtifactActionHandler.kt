@@ -16,6 +16,7 @@ import java.io.EOFException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.UUID
 
 internal data class ApkDownloadProgress(
     val downloadedBytes: Long,
@@ -30,7 +31,10 @@ internal object ApkArtifactActionHandler {
     private const val INSTALLED_ARTIFACT_PREFS = "generated_app_installed_artifacts"
     private val downloadFileMutex = Mutex()
 
-    internal fun shouldLaunchInstalledArtifact(packageInstalled: Boolean): Boolean = packageInstalled
+    internal fun shouldLaunchInstalledArtifact(
+        packageInstalled: Boolean,
+        installedArtifactMatches: Boolean
+    ): Boolean = packageInstalled && installedArtifactMatches
 
     fun localApkFile(
         context: Context,
@@ -106,7 +110,9 @@ internal object ApkArtifactActionHandler {
         deviceId: String,
         phoneNumber: String?,
         onProgress: suspend (ApkDownloadProgress) -> Unit = {},
-        onRetry: suspend (attempt: Int, maxAttempts: Int) -> Unit = { _, _ -> }
+        onRetry: suspend (attempt: Int, maxAttempts: Int) -> Unit = { _, _ -> },
+        preparationApiService: VibeApiService = apiService,
+        onPreparing: suspend (ApkPreparationFeedback) -> Unit = {}
     ): File {
         return downloadFileMutex.withLock {
             downloadToCacheLocked(
@@ -118,7 +124,10 @@ internal object ApkArtifactActionHandler {
                 deviceId = deviceId,
                 phoneNumber = phoneNumber,
                 onProgress = onProgress,
-                onRetry = onRetry
+                onRetry = onRetry,
+                preparationApiService = preparationApiService,
+                onPreparing = onPreparing,
+                waitingMessage = context.getString(R.string.download_apk_preparing_request)
             )
         }
     }
@@ -132,7 +141,10 @@ internal object ApkArtifactActionHandler {
         deviceId: String,
         phoneNumber: String?,
         onProgress: suspend (ApkDownloadProgress) -> Unit,
-        onRetry: suspend (attempt: Int, maxAttempts: Int) -> Unit
+        onRetry: suspend (attempt: Int, maxAttempts: Int) -> Unit,
+        preparationApiService: VibeApiService,
+        onPreparing: suspend (ApkPreparationFeedback) -> Unit,
+        waitingMessage: String
     ): File {
         val normalizedTaskId = taskId.trim().takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("missing task_id for download")
@@ -151,7 +163,10 @@ internal object ApkArtifactActionHandler {
                         deviceId = deviceId,
                         phoneNumber = phoneNumber,
                         temp = temp,
-                        onProgress = onProgress
+                        onProgress = onProgress,
+                        preparationApiService = preparationApiService,
+                        onPreparing = onPreparing,
+                        waitingMessage = waitingMessage
                     )
                     replaceDownloadedFile(temp, target)
                     return target
@@ -177,18 +192,23 @@ internal object ApkArtifactActionHandler {
         deviceId: String,
         phoneNumber: String?,
         temp: File,
-        onProgress: suspend (ApkDownloadProgress) -> Unit
+        onProgress: suspend (ApkDownloadProgress) -> Unit,
+        preparationApiService: VibeApiService,
+        onPreparing: suspend (ApkPreparationFeedback) -> Unit,
+        waitingMessage: String
     ) {
         val existingBytes = temp.length().coerceAtLeast(0L)
         val requestedRange = existingBytes.takeIf { it > 0L }?.let { "bytes=$it-" }
-        val response = apiService.downloadApk(
-            taskId,
-            deviceId,
-            null,
-            phoneNumber,
-            artifactPath,
-            requestedRange
-        )
+        val requestId = UUID.randomUUID().toString()
+        val response = withApkPreparationFeedback(
+            taskId = taskId,
+            requestId = requestId,
+            waitingMessage = waitingMessage,
+            fetchStatus = { preparationApiService.getApkDownloadStatus(taskId, requestId, deviceId, phoneNumber) },
+            onFeedback = onPreparing
+        ) {
+            apiService.downloadApk(taskId, deviceId, null, phoneNumber, artifactPath, requestedRange, requestId)
+        }
         if (!response.isSuccessful) {
             val rawBody = response.errorBody()?.string()?.trim().orEmpty()
             val suffix = rawBody.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()

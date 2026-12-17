@@ -87,7 +87,7 @@ class LintValidationGuard:
             if path.is_symlink():
                 protected[relative] = "symlink:" + str(path.readlink())
                 continue
-            if not relative.startswith("app/src/"):
+            if not relative.startswith("app/src/") or relative.startswith("app/src/test/java/kr/ac/kangwon/hai/generated/verification/"):
                 protected[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
             elif path.suffix in {".kt", ".java", ".xml"}:
                 for directive in _SUPPRESSION.findall(path.read_text(encoding="utf-8", errors="replace")):

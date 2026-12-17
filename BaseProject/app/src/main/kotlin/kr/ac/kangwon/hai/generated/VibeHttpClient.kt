@@ -31,7 +31,7 @@ class VibeHttpClient(
         method: String,
         url: String,
         payload: JSONObject? = null,
-    ): JSONObject = suspendCancellableCoroutine { continuation ->
+    ): JSONObject {
         val requestBuilder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
@@ -40,31 +40,54 @@ class VibeHttpClient(
             ?.toRequestBody(JSON_MEDIA_TYPE)
         requestBuilder.method(method, requestBody)
 
-        val call = client.newCall(requestBuilder.build())
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, error: IOException) {
-                if (continuation.isActive) continuation.resumeWithException(error)
-            }
+        return execute(requestBuilder.build()) { response ->
+            val responseText = response.body?.string().orEmpty()
+            if (responseText.isBlank()) JSONObject() else JSONObject(responseText)
+        }
+    }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    val responseText = response.body?.string().orEmpty()
-                    if (!continuation.isActive) return
-                    if (!response.isSuccessful) {
-                        continuation.resumeWithException(
-                            VibeHttpException(response.code, responseText),
-                        )
-                        return
+    /** Reads public text asynchronously. Run subsequent HTML/XML parsing on a background dispatcher. */
+    suspend fun getText(url: String, maxBytes: Long = 2L * 1024 * 1024): String {
+        require(maxBytes in 1..8L * 1024 * 1024) { "Text response limit must be between 1 byte and 8 MiB" }
+        val request = Request.Builder().url(url)
+            .header("Accept", "text/html, application/xhtml+xml, text/plain, application/xml, text/csv, */*;q=0.5")
+            .build()
+        return execute(request, maxBytes = maxBytes) { response ->
+            // ResponseBody handles Content-Type charset and BOM after the bounded read.
+            response.body?.string().orEmpty()
+        }
+    }
+
+    private suspend fun <T> execute(request: Request, maxBytes: Long? = null, decode: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            if (!continuation.isActive) return
+                            if (maxBytes != null) response.body?.let { body ->
+                                if (body.contentLength() > maxBytes) throw IOException("Text response exceeds the allowed size")
+                                val source = body.source()
+                                source.request(maxBytes + 1)
+                                if (source.buffer.size > maxBytes) throw IOException("Text response exceeds the allowed size")
+                            }
+                            if (!response.isSuccessful) {
+                                throw VibeHttpException(response.code, response.body?.string().orEmpty())
+                            }
+                            decode(response)
+                        }
                     }
-                    runCatching {
-                        if (responseText.isBlank()) JSONObject() else JSONObject(responseText)
-                    }.onSuccess(continuation::resume)
+                    result.onSuccess(continuation::resume)
                         .onFailure(continuation::resumeWithException)
                 }
-            }
-        })
-    }
+            })
+        }
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

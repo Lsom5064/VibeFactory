@@ -69,6 +69,15 @@ data class RuntimeErrorReportRequest(
     val report_kind: String? = null
 )
 
+data class ApkDownloadStatusResponse(
+    val task_id: String,
+    val request_id: String,
+    val state: String,
+    val stage: String,
+    val message: String,
+    val elapsed_seconds: Double = 0.0
+)
+
 data class StatusResponse(
     val task_id: String = "",
     val status: String,
@@ -241,7 +250,8 @@ data class UiLayoutDocumentResponse(
     val unresolved_resources: List<UiResourceReferenceDto> = emptyList(),
     val preview_children: List<UiPreviewChildDto> = emptyList(),
     val preview_dynamic_text_view_ids: List<String> = emptyList(),
-    val preview_hidden_view_ids: List<String> = emptyList()
+    val preview_hidden_view_ids: List<String> = emptyList(),
+    val preview_view_classes: Map<String, String> = emptyMap()
 )
 
 data class UiEditorImageMetadataDto(

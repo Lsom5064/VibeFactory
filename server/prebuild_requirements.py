@@ -13,7 +13,6 @@ class IntegrationDefinition:
     title: str
     requirement_type: str
     execution_location: str
-    trigger_groups: tuple[tuple[str, ...], ...]
     environment_groups: tuple[tuple[str, ...], ...]
     client_build_environment: tuple[str, ...]
     setup_steps: tuple[str, ...]
@@ -25,6 +24,8 @@ class IntegrationDefinition:
     credential_pattern: str = ""
     package_allowlist_environment: str = ""
     supported: bool = True
+    provider_id: str = ""
+    client_config_transport: str = "environment"
 
 
 EXTERNAL_CREDENTIAL_ENV_KEYS = (
@@ -63,7 +64,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="OpenAI API",
         requirement_type="server_api_key",
         execution_location="server_proxy",
-        trigger_groups=(("openai", "chatgpt", "gpt"), ("ai 채팅", "ai 분석", "ai 상담", "llm")),
         environment_groups=(("APP_RUNTIME_OPENAI_API_KEY",),),
         client_build_environment=(),
         setup_steps=(
@@ -72,13 +72,8 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
             "서버의 APP_RUNTIME_OPENAI_API_KEY에 등록한 뒤 서버를 다시 시작합니다.",
         ),
         setup_url="https://platform.openai.com/api-keys",
-        security_note="입력한 키는 연구 기록으로 저장되며, 생성 앱에는 넣지 않고 VibeFactory 서버가 대신 호출합니다.",
-        setup_owner="participant",
-        participant_credential_environment="APP_RUNTIME_OPENAI_API_KEY",
-        participant_setup_steps=(
-            "OpenAI Platform에서 연구용 프로젝트를 만들고 API 키를 발급합니다.",
-            "결제 수단과 프로젝트 사용량 한도를 확인합니다.",
-        ),
+        security_note="서버에 등록된 키로 VibeFactory 서버가 대신 호출하며, 참가자에게 키 발급·등록을 요청하거나 생성 앱에 키를 넣지 않습니다.",
+        setup_owner="researcher",
         credential_pattern=r"sk-[A-Za-z0-9_-]{10,}",
     ),
     IntegrationDefinition(
@@ -86,10 +81,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="Google Maps Platform",
         requirement_type="android_api_key",
         execution_location="client_build",
-        trigger_groups=(
-            ("google maps", "google map", "구글 지도", "places api", "places sdk", "google places"),
-            ("nearby cafe", "nearby place", "주변 카페", "주변 장소"),
-        ),
         environment_groups=(("GOOGLE_MAPS_API_KEY",),),
         client_build_environment=("GOOGLE_MAPS_API_KEY",),
         setup_steps=(
@@ -109,7 +100,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="Firebase",
         requirement_type="cloud_project",
         execution_location="provider_sdk",
-        trigger_groups=(("firebase", "파이어베이스", "firestore", "fcm", "firebase auth"),),
         environment_groups=(("FIREBASE_CONFIG_JSON",),),
         client_build_environment=(),
         setup_steps=(
@@ -127,7 +117,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="Supabase",
         requirement_type="cloud_project",
         execution_location="provider_sdk",
-        trigger_groups=(("supabase", "수파베이스"),),
         environment_groups=(("SUPABASE_URL",), ("SUPABASE_ANON_KEY",)),
         client_build_environment=(),
         setup_steps=(
@@ -145,7 +134,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="Google 계정 OAuth",
         requirement_type="oauth",
         execution_location="server_oauth",
-        trigger_groups=(("gmail", "구글 캘린더", "google calendar", "google drive", "구글 드라이브", "구글 로그인"),),
         environment_groups=(("GOOGLE_OAUTH_CLIENT_ID",), ("GOOGLE_OAUTH_CLIENT_SECRET",)),
         client_build_environment=(),
         setup_steps=(
@@ -160,14 +148,15 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
     ),
     IntegrationDefinition(
         integration_id="weather",
-        title="실시간 날씨 API",
+        provider_id="openweather",
+        title="OpenWeather",
         requirement_type="server_api_key",
         execution_location="client_build",
-        trigger_groups=(("openweather", "weatherapi", "실시간 날씨", "현재 날씨", "날씨 예보"),),
         environment_groups=(("OPENWEATHER_API_KEY",),),
         client_build_environment=("OPENWEATHER_API_KEY",),
+        client_config_transport="build_config",
         setup_steps=(
-            "날씨 제공자를 선택하고 개발자 계정을 만듭니다.",
+            "OpenWeather 개발자 계정을 만듭니다.",
             "호출량과 상업적 이용 조건을 확인한 뒤 API 키를 발급합니다.",
             "키를 서버의 OPENWEATHER_API_KEY에 등록합니다.",
         ),
@@ -186,9 +175,9 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="공공데이터포털 API",
         requirement_type="server_api_key",
         execution_location="client_build",
-        trigger_groups=(("공공데이터", "data.go.kr", "공공 api", "공공api"),),
         environment_groups=(("DATA_GO_KR_SERVICE_KEY",),),
         client_build_environment=("DATA_GO_KR_SERVICE_KEY",),
+        client_config_transport="build_config",
         setup_steps=(
             "공공데이터포털 계정을 만들고 사용할 API의 활용 신청을 합니다.",
             "승인 상태, 일일 호출 한도, 응답 형식을 확인합니다.",
@@ -206,31 +195,31 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
     ),
     IntegrationDefinition(
         integration_id="email_delivery",
-        title="자동 이메일 발송 서비스",
+        provider_id="sendgrid",
+        title="SendGrid",
         requirement_type="server_credential",
         execution_location="server_adapter",
-        trigger_groups=(("smtp", "sendgrid", "aws ses", "자동 메일", "메일 자동", "이메일 발송"),),
-        environment_groups=(("SENDGRID_API_KEY", "AWS_SES_ACCESS_KEY_ID"),),
+        environment_groups=(("SENDGRID_API_KEY",),),
         client_build_environment=(),
         setup_steps=(
-            "SendGrid 또는 AWS SES 같은 발송 제공자를 선택합니다.",
+            "SendGrid 계정을 준비합니다.",
             "발신 주소나 도메인을 인증하고 테스트 또는 운영 발송 제한을 확인합니다.",
             "발급 자격증명을 서버에만 등록하고 예약 발송 작업도 서버에서 실행합니다.",
         ),
-        setup_url="https://docs.aws.amazon.com/ses/latest/dg/setting-up.html",
+        setup_url="https://www.twilio.com/docs/sendgrid",
         security_note="SMTP 비밀번호와 발송 API 키는 APK에 포함하면 안 됩니다.",
         supported=False,
     ),
     IntegrationDefinition(
         integration_id="sms_delivery",
-        title="문자 메시지 발송 서비스",
+        provider_id="twilio",
+        title="Twilio",
         requirement_type="server_credential",
         execution_location="server_adapter",
-        trigger_groups=(("twilio", "solapi", "문자 자동", "sms 발송", "문자 발송"),),
-        environment_groups=(("TWILIO_AUTH_TOKEN", "SOLAPI_API_SECRET"),),
+        environment_groups=(("TWILIO_ACCOUNT_SID",), ("TWILIO_AUTH_TOKEN",)),
         client_build_environment=(),
         setup_steps=(
-            "문자 발송 제공자 계정을 만들고 발신번호 인증을 완료합니다.",
+            "Twilio 계정을 준비하고 발신번호 인증을 완료합니다.",
             "API 키와 비밀 값을 발급하고 발송 한도와 비용 알림을 설정합니다.",
             "자격증명은 서버 전용 설정에 등록합니다.",
         ),
@@ -240,10 +229,10 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
     ),
     IntegrationDefinition(
         integration_id="payments",
-        title="온라인 결제 서비스",
+        provider_id="toss_payments",
+        title="Toss Payments",
         requirement_type="payment_account",
         execution_location="server_adapter",
-        trigger_groups=(("토스페이먼츠", "toss payments", "stripe", "실제 결제", "온라인 결제"),),
         environment_groups=(("TOSS_PAYMENTS_CLIENT_KEY",), ("TOSS_PAYMENTS_SECRET_KEY",)),
         client_build_environment=(),
         setup_steps=(
@@ -260,7 +249,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="Kakao Developers",
         requirement_type="provider_account",
         execution_location="mixed",
-        trigger_groups=(("카카오 로그인", "카카오맵", "kakao map", "카카오 api", "카카오톡 공유"),),
         environment_groups=(("KAKAO_NATIVE_APP_KEY",),),
         client_build_environment=("KAKAO_NATIVE_APP_KEY",),
         setup_steps=(
@@ -277,7 +265,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="NAVER Developers / Maps",
         requirement_type="provider_account",
         execution_location="mixed",
-        trigger_groups=(("네이버 로그인", "네이버 지도", "naver map", "네이버 api", "clova"),),
         environment_groups=(("NAVER_MAP_CLIENT_ID", "NAVER_CLIENT_ID"),),
         client_build_environment=("NAVER_MAP_CLIENT_ID",),
         setup_steps=(
@@ -294,7 +281,6 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
         title="YouTube Data API",
         requirement_type="server_api_key",
         execution_location="server_adapter",
-        trigger_groups=(("youtube data api", "유튜브 api", "유튜브 검색", "youtube 검색"),),
         environment_groups=(("YOUTUBE_API_KEY",),),
         client_build_environment=(),
         setup_steps=(
@@ -310,24 +296,52 @@ INTEGRATION_CATALOG: tuple[IntegrationDefinition, ...] = (
 
 
 CATALOG_BY_ID = {item.integration_id: item for item in INTEGRATION_CATALOG}
+CATALOG_BY_PROVIDER_ID = {item.provider_id or item.integration_id: item for item in INTEGRATION_CATALOG}
+
+
+def integration_catalog_prompt() -> str:
+    """Describe installed adapters without prescribing one for an app category."""
+    return "\n".join(
+        f"- provider_id={item.provider_id or item.integration_id}: {item.title}; "
+        f"adapter={'available' if item.supported else 'not available'}"
+        for item in INTEGRATION_CATALOG
+    )
+
+
+PUBLIC_DATA_ACCESS_POLICY = """
+Data acquisition policy:
+- Determine what data the requested behavior actually needs before selecting a source, transport or provider. API access is not mandatory. Do not map an app category to a vendor or require credentials merely because the app displays external information.
+- Consider local/user-supplied data, public JSON/XML/RSS/CSV/downloads, public HTML page extraction, and authenticated APIs. Preserve the user's chosen source and automatic/manual behavior. When the source is an ordinary implementation choice, let the coding agent choose and verify a suitable source instead of asking the user to choose a vendor, API or parsing library.
+- Public page extraction is supported as app-side HTTP retrieval and parsing (capability=public_web, access_method=public_web, execution_location=android_app). No API key or new server deployment is required just to read permitted public HTML. Public non-HTML responses use public_http. Record source_urls when known and a concrete implementation_plan, including how the source will be verified if not yet known.
+- The coding agent must check the actual response, requested fields and source suitability before claiming success. A page requiring JavaScript rendering is not evidence that a plain HTTP parser can retrieve the data. Missing or blocked data must produce an honest unavailable/retry state, not fabricated values or silent substitution of manual input.
+- Respect the source's access conditions, robots directives and request limits. Cache results and use bounded retrieval/retries appropriate to the feature. Do not bypass authentication, access controls, CAPTCHAs or paywalls; do not collect private data without the required access.
+- A continuously running collector, arbitrary per-app backend deployment, authenticated private source or unavailable browser automation is not supplied by public_web. Determine whether a real missing capability is needed; do not claim it exists or remove the requested behavior to hide that gap.
+- Ask a source/behavior question only when a material user-visible requirement cannot be determined or preserved. The lack of an API key alone is not a blocker when the requested data can actually be obtained by another permitted method.
+""".strip()
 
 # Shared by initial specification and code-aware follow-up analysis. These are
 # existing runtime capabilities, not permission to deploy a new shared service.
-PREBUILD_REQUIREMENTS_POLICY = """
+PREBUILD_REQUIREMENTS_POLICY = f"""
 Pre-build requirement policy (applies to the entire agreed app after this change):
 - Return a complete current prebuild_requirements snapshot, including still-used integrations. An empty array explicitly means none. Remove requirements for features the user excluded; never revive them from old conversation text.
-- Classify actual requested behavior, not keywords, brand comparisons, UI labels, historical mentions, or explicitly excluded features. Displaying prices/totals is not processing payments; a local calendar is not Google OAuth; drawing a chart is not fetching external data.
+- Classify actual requested behavior, not keywords, brand comparisons, UI labels, historical mentions, or explicitly excluded features. Local display and computation do not by themselves require remote services or external accounts.
 - Ordinary implementation is not an external prerequisite. Local CRUD, calculations, filtering, charts and recording history from user entries or available responses can be implemented in app code. Simple shared records can use the existing VibeDataClient server API. Known public HTTP endpoints without credentials can use VibeHttpClient.
+- Reusing an existing VibeFactory runtime is implementation work, not provisioning a new backend. Describe the concrete reuse plan with access_method=existing_runtime, execution_location=android_app_and_existing_server, type=backend or data_source, capability=local_app or shared_records, resolution=implementation, and empty provider_id/source_urls. This describes only the app-to-existing-server contract; it does not assert that external credentials are configured. Keep any actual provider credential requirements as separate catalog entries (the current VibeLlmClient proxy uses provider_id=openai). Do not invent an unsupported custom backend prerequisite merely to preserve an existing runtime call.
+- OpenAI-powered app features use VibeLlmClient and the server-managed OpenAI credential. Never ask participants to issue, register, provide or approve an OpenAI API key, account or billing setup. Consult server_capabilities for availability. If unavailable, report the server-owned dependency as provider_id=openai; server configuration is not a participant choice. Do not place its credential question in questions or assistant_reply.
 - Delegate ordinary technical decisions to the coding agent: Android APIs, available built-in sensors, sensor fusion/filtering/calibration, game physics, layouts, algorithms, storage implementation, permission request flows, and reasonable tuning defaults. Do not ask users to choose APIs, sensors with equivalent behavior, thresholds, or implementation steps when their intended behavior is already clear.
+- Choose a suitable implementation and conservative defaults for reversible technical policies such as on-device notification scheduling, refresh/retry intervals, caching, and permission handling. Put the selected behavior in the editable specification and acceptance criteria instead of asking a non-developer to select a framework or approve an implementation policy. Preserve explicit user constraints; do not silently change the requested behavior.
+- Android framework facilities and on-device libraries use access_method=local, execution_location=android_app, and capability=local_app. They are not access_method=existing_runtime, which is reserved for calls to the existing VibeFactory server. On-device scheduling is ordinary implementation, not a new server scheduler or an external service to register.
 - Built-in hardware reported in device_info is available, not missing external equipment. Reading an available accelerometer/camera and implementing its lifecycle or permission flow is local_app implementation. Only unavailable required hardware, privileged access, or a genuinely different user-visible control scheme may require a question. Do not replace a requested interaction merely to avoid implementing it.
-- For such work, omit a prerequisite or use resolution=implementation with a concrete implementation_plan and capability=local_app, shared_records, or public_http. Preserve this plan in the app specification and acceptance criteria. Do not require the user to prepare a backend just to program these features.
+- For such work, omit a prerequisite or use resolution=implementation with a concrete implementation_plan and capability=local_app, shared_records, public_http, or public_web. Preserve this plan in the app specification and acceptance criteria. Do not require the user to prepare a backend just to program these features.
 - These capabilities do NOT include deploying arbitrary per-app server code, always-on collectors/schedulers, private external datasets, production authentication/authorization, cloud file hosting, or provider credentials. Never claim those are available merely because server code could theoretically implement them.
-- If an external data provider/source or a materially different behavior is undecided, use resolution=clarification and one concrete Korean question with options. Distinguish importing a supplied file, manual updates, and automatic external collection. Do not substitute one for another without user agreement. Keep requested graphs/history when asking about the source; do not remove them as a workaround.
+- Ordinary provider and transport choices belong to the coding agent. Use resolution=clarification only for an unresolved material user-visible source/behavior constraint. Distinguish importing a supplied file, manual updates, and automatic external collection. Do not substitute one for another without user agreement or remove requested functionality as a workaround.
 - Never use clarification with an empty question or a list of coding instructions. State exactly which user-visible decision is unresolved and how to answer it in chat. Do not ask again about decisions already answered in the conversation.
-- For real external credentials, accounts, package registration or unavailable infrastructure use resolution=external_setup and capability=none. Use catalog IDs when applicable. The server, not the model, determines whether configuration and integration support are ready.
+- For real external credentials, accounts, package registration or unavailable infrastructure use resolution=external_setup and capability=none. Set provider_id to the exact selected provider, not a category such as weather/payments; leave it empty for local/public unauthenticated acquisition. The server, not the model, determines whether configuration and integration support are ready. Never map an unknown provider to another provider's credentials.
 - Use resolution=advisory for install-time settings, supported Android scheduling limits or permissions that do not prevent implementation. Privileged/unsupported behavior still requires clarification or external setup; do not disguise it as ordinary implementation.
+- For on-device reminders, let the coding agent choose the Android scheduling API appropriate to the requested timing and supported device, implement permission/settings handling and persistence, and explain any real delivery limits in the app. Do not ask the user to choose that API or a battery-management policy. Ask about an alternative only if a requested essential guarantee cannot actually be supported.
 - Set blocking=false for implementation and advisory. Preserve advisories in the generated app's implementation/usage instructions; do not require a separate acknowledgement before building. Already configured supported integrations also need no additional prerequisite approval.
 - implementation_plan and question must be empty when inapplicable. Never put secret values in any output. Standalone research API keys for supported participant-managed providers may be registered in chat; provider apps, OAuth, signing and service accounts remain researcher-managed.
+{PUBLIC_DATA_ACCESS_POLICY}
 """.strip()
 
 
@@ -347,11 +361,6 @@ def _normalized(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
-def _matches(definition: IntegrationDefinition, prompt: str) -> bool:
-    lowered = prompt.lower()
-    return any(any(token.lower() in lowered for token in group) for group in definition.trigger_groups)
-
-
 def _configured_packages(environment: Mapping[str, str], environment_name: str) -> set[str]:
     if not environment_name:
         return set()
@@ -363,7 +372,38 @@ def _configured_packages(environment: Mapping[str, str], environment_name: str) 
 
 
 def _credentials_configured(definition: IntegrationDefinition, environment: Mapping[str, str]) -> bool:
+    if definition.integration_id == "openai":
+        return bool(server_openai_api_key(environment))
     return all(any(_normalized(environment.get(key)) for key in group) for group in definition.environment_groups)
+
+
+def server_openai_api_key(environment: Mapping[str, str]) -> str:
+    """Resolve the server credential only; callers must not mix Task secrets in."""
+    return str(environment.get("APP_RUNTIME_OPENAI_API_KEY") or environment.get("OPENAI_API_KEY") or "").strip()
+
+
+def satisfied_setup_questions(
+    raw_requirements: Sequence[Mapping[str, Any]],
+    resolved_requirements: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    """Identify setup questions superseded by authoritative provider state.
+
+    Match the structured requirement's exact question, never app names or
+    keyword guesses. Preserve genuine feature/source choices.
+    """
+    providers = {str(item.get("provider_id") or item.get("id") or ""): item for item in resolved_requirements}
+    ignored: set[str] = set()
+    for raw in raw_requirements:
+        provider = str(raw.get("provider_id") or raw.get("id") or "")
+        resolved = providers.get(provider)
+        if not resolved or raw.get("resolution") == "clarification":
+            continue
+        if not (resolved.get("configured") and resolved.get("supported")) and provider != "openai":
+            continue
+        question = _normalized(raw.get("question"))
+        if question:
+            ignored.add(question)
+    return ignored
 
 
 def _catalog_requirement(
@@ -391,6 +431,8 @@ def _catalog_requirement(
         environment_names.append(definition.package_allowlist_environment)
     return {
         "id": definition.integration_id,
+        "provider_id": definition.provider_id or definition.integration_id,
+        "access_method": "authenticated_api",
         "title": definition.title,
         "type": definition.requirement_type,
         "reason": _normalized(reason) or f"요청한 기능에 {definition.title} 연결이 필요합니다.",
@@ -410,6 +452,7 @@ def _catalog_requirement(
         "credential_pattern": definition.credential_pattern,
         "environment_names": environment_names,
         "client_build_environment": list(definition.client_build_environment),
+        "client_config_transport": definition.client_config_transport,
         "credentials_configured": credentials_configured,
         "package_name": normalized_package_name,
         "package_registration_required": package_registration_required,
@@ -434,7 +477,7 @@ def _clarification_question(item: Mapping[str, Any], title: str) -> str:
 
 
 def _custom_requirement(item: Mapping[str, Any]) -> dict[str, Any] | None:
-    title = _normalized(item.get("title") or item.get("provider") or item.get("capability"))
+    title = _normalized(item.get("title") or item.get("provider_id") or item.get("provider") or item.get("capability"))
     reason = _normalized(item.get("reason"))
     requirement_type = _normalized(item.get("type") or "external_requirement").lower()
     if not title and not reason:
@@ -453,16 +496,58 @@ def _custom_requirement(item: Mapping[str, Any]) -> dict[str, Any] | None:
     resolution = _normalized(item.get("resolution")).lower()
     plan = _normalized(item.get("implementation_plan"))
     capability = _normalized(item.get("capability")).lower()
+    access_method = _normalized(item.get("access_method")).lower()
+    execution_location = _normalized(item.get("execution_location")).lower()
+    provider_id = _normalized(item.get("provider_id")).lower()
     implementation_types = {
-        "local_app": {"backend", "data_source", "background_execution", "hardware", "special_permission"},
+        "local_app": {"backend", "data_source", "background_execution", "hardware", "special_permission", "policy"},
         "shared_records": {"backend", "data_source"},
         "public_http": {"data_source"},
+        "public_web": {"data_source"},
     }
-    if requirement_type in credential_types:
+    # Authentication on a reused app/server transport is not itself a request
+    # for new credentials. Accept the older authenticated_api representation
+    # only with the same explicit, bounded runtime implementation contract.
+    # Never infer reuse from the requirement id, title or prose in the plan.
+    uses_existing_runtime = (
+        access_method in {"existing_runtime", "authenticated_api"}
+        and resolution == "implementation"
+        and bool(plan)
+        and requirement_type in {"backend", "data_source"}
+        and capability in {"local_app", "shared_records"}
+        and execution_location == "android_app_and_existing_server"
+        and not provider_id
+        and not item.get("source_urls")
+    )
+    # Some analyses call Android's own facilities an "existing runtime".
+    # Correct that transport label only for explicit, device-only local work;
+    # retain real questions, credentials and external/server prerequisites.
+    if (
+        access_method == "existing_runtime"
+        and resolution in {"implementation", "advisory"}
+        and capability == "local_app"
+        and requirement_type in implementation_types["local_app"]
+        and execution_location in {"android_app", "app", "client"}
+        and not provider_id
+        and not item.get("source_urls")
+    ):
+        access_method = "local"
+        execution_location = "android_app"
+    if requirement_type in credential_types or (
+        access_method == "authenticated_api" and not uses_existing_runtime
+    ) or (access_method == "existing_runtime" and provider_id):
         resolution = "external_setup"
+    elif access_method == "existing_runtime" and not uses_existing_runtime:
+        resolution = "clarification"
     elif resolution == "implementation":
         if not plan or requirement_type not in implementation_types.get(capability, set()):
             resolution = "clarification"
+        elif requirement_type == "policy" and execution_location not in {"android_app", "app", "client"}:
+            resolution = "clarification"
+        elif capability == "public_web" and execution_location not in {"", "android_app", "app", "client"}:
+            resolution = "clarification"
+        elif capability == "public_web" and not execution_location:
+            execution_location = "android_app"
     elif resolution not in {"clarification", "external_setup", "advisory"}:
         # Legacy custom blockers have no configuration mechanism. Ask what is
         # actually missing instead of presenting an endlessly failing recheck.
@@ -471,12 +556,20 @@ def _custom_requirement(item: Mapping[str, Any]) -> dict[str, Any] | None:
     # Credentials were forced to external_setup above; an advisory is not an
     # instruction to stop before implementing a runtime permission flow.
     blocking = resolution in {"external_setup", "clarification"}
-    requirement_id = _normalized(item.get("id"))
+    requirement_id = provider_id or _normalized(item.get("id"))
     if not requirement_id:
         digest = hashlib.sha256(f"{title}|{reason}".encode("utf-8")).hexdigest()[:8]
         requirement_id = f"custom_{digest}"
+    source_urls = item.get("source_urls")
+    if not isinstance(source_urls, list):
+        source_urls = []
     return {
         "id": requirement_id,
+        "provider_id": provider_id,
+        "access_method": "existing_runtime" if uses_existing_runtime else access_method,
+        "source_urls": [
+            _normalized(url) for url in source_urls if isinstance(url, str) and _normalized(url)
+        ][:4],
         "title": title or "추가 준비사항",
         "type": requirement_type,
         "reason": reason or "앱 생성 전에 준비 여부를 확인해야 합니다.",
@@ -489,15 +582,15 @@ def _custom_requirement(item: Mapping[str, Any]) -> dict[str, Any] | None:
         "configured": not blocking,
         "supported": not blocking,
         "acknowledgement_only": resolution == "advisory",
-        "execution_location": _normalized(item.get("execution_location")) or "user_setup",
+        "execution_location": execution_location or "user_setup",
         "setup_steps": [
             _normalized(step)
             for step in item.get("setup_steps", [])
             if _normalized(step)
-        ] or ["필요한 계정, 기기 설정 또는 서비스 이용 조건을 확인합니다."],
+        ] or ([] if not blocking else ["필요한 계정, 기기 설정 또는 서비스 이용 조건을 확인합니다."]),
         "setup_url": _normalized(item.get("setup_url")),
         "security_note": _normalized(item.get("security_note"))
-        or "담당 연구원이 필요한 연결 방법을 확인합니다.",
+        or ("담당 연구원이 필요한 연결 방법을 확인합니다." if blocking else ""),
         "participant_setup_steps": [],
         "setup_owner": "researcher" if resolution == "external_setup" else "participant",
         "participant_can_register": False,
@@ -530,7 +623,15 @@ def resolve_prebuild_requirements(
 
     for raw_item in agent_requirements or []:
         requirement_id = _normalized(raw_item.get("id")).lower()
-        definition = CATALOG_BY_ID.get(requirement_id)
+        provider_id = _normalized(raw_item.get("provider_id")).lower()
+        definition = CATALOG_BY_PROVIDER_ID.get(provider_id or requirement_id)
+        if not definition and not provider_id and requirement_id in CATALOG_BY_ID:
+            legacy = CATALOG_BY_ID[requirement_id]
+            # Prior resolved snapshots identify their installed adapter explicitly.
+            # Bare category IDs from a new analysis do not select a provider.
+            expected_keys = [key for group in legacy.environment_groups for key in group]
+            if raw_item.get("environment_names") == expected_keys and raw_item.get("setup_url") == legacy.setup_url:
+                definition = legacy
         if definition is not None:
             append(
                 _catalog_requirement(
@@ -541,20 +642,13 @@ def resolve_prebuild_requirements(
                 )
             )
         else:
-            append(_custom_requirement(raw_item))
+            item = dict(raw_item)
+            if not provider_id and requirement_id in CATALOG_BY_ID and not item.get("resolution"):
+                item.update(title=item.get("title") or "데이터 출처와 연결 방법",
+                            resolution="clarification", blocking=True)
+            append(_custom_requirement(item))
 
-    # A semantic result (even []) is authoritative about scope. Keywords are
-    # only a compatibility fallback when no semantic analysis was supplied.
-    for definition in INTEGRATION_CATALOG if agent_requirements is None else ():
-        if definition.integration_id not in seen and _matches(definition, prompt):
-            append(
-                _catalog_requirement(
-                    definition,
-                    reason="",
-                    environment=env,
-                    package_name=package_name,
-                )
-            )
+    # No keyword fallback: scope and provider selection require semantic input.
 
     return resolved[:8]
 

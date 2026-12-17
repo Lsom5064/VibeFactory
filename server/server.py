@@ -3,6 +3,7 @@ import binascii
 import hashlib
 import importlib
 import json
+import logging
 import os
 import queue
 import re
@@ -14,6 +15,7 @@ import subprocess
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -25,17 +27,40 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 
 try:
+    from .structured_agent_recovery import StructuredAgentFailure, run_request_with_recovery
+except ImportError:
+    from structured_agent_recovery import StructuredAgentFailure, run_request_with_recovery
+
+try:
+    from .apk_preparation import ApkPreparationProgress, MESSAGES as APK_PREPARATION_MESSAGES
+except ImportError:
+    from apk_preparation import ApkPreparationProgress, MESSAGES as APK_PREPARATION_MESSAGES
+
+try:
+    from .app_data_history import initialize_app_data_history, append_app_data_history
+    from .client_request_logging import initialize_client_request_logging, register_client_request_logging_routes
+except ImportError:
+    from app_data_history import initialize_app_data_history, append_app_data_history
+    from client_request_logging import initialize_client_request_logging, register_client_request_logging_routes
+
+try:
     from .json_response_compression import JsonResponseCompressionMiddleware
 except ImportError:
     from json_response_compression import JsonResponseCompressionMiddleware
 
 try:
-    from .lint_recovery import LintValidationGuard, diagnose_lint_failure, render_lint_repair_prompt
+    from .ui_preview_policy import XML_UI_PREVIEW_POLICY
 except ImportError:
-    from lint_recovery import LintValidationGuard, diagnose_lint_failure, render_lint_repair_prompt
+    from ui_preview_policy import XML_UI_PREVIEW_POLICY
+
+try:
+    from .lint_recovery import LintValidationGuard
+except ImportError:
+    from lint_recovery import LintValidationGuard
 
 try:
     from .api_models import (
+        ApkDownloadStatusResponse,
         AppDataCreateRequest,
         AppDataUpdateRequest,
         AppLlmConfigRequest,
@@ -48,11 +73,12 @@ try:
         TaskUpdateRequest,
         UiEditorDraftRequest,
         UiEditorImageRequest,
-        UiEditorBatchConfirmRequest,
         UiEditorSubmitRequest,
+        UiEditorBatchConfirmRequest,
     )
 except ImportError:
     from api_models import (  # type: ignore[no-redef]
+        ApkDownloadStatusResponse,
         AppDataCreateRequest,
         AppDataUpdateRequest,
         AppLlmConfigRequest,
@@ -65,8 +91,8 @@ except ImportError:
         TaskUpdateRequest,
         UiEditorDraftRequest,
         UiEditorImageRequest,
-        UiEditorBatchConfirmRequest,
         UiEditorSubmitRequest,
+        UiEditorBatchConfirmRequest,
     )
 
 try:
@@ -108,6 +134,11 @@ except ImportError:
     )
 
 try:
+    from .build_recovery import STAGE_NAMES, diagnose_build_failure, render_build_repair_prompt, recovery_stop_message
+except ImportError:
+    from build_recovery import STAGE_NAMES, diagnose_build_failure, render_build_repair_prompt, recovery_stop_message
+
+try:
     from .project_builder import (
         GENERATED_APK_SIDELOAD_VERSION_CODE,
         native_android_project_builder,
@@ -121,6 +152,8 @@ except ImportError:
 try:
     from .prebuild_requirements import (
         PREBUILD_REQUIREMENTS_POLICY,
+        PUBLIC_DATA_ACCESS_POLICY,
+        integration_catalog_prompt,
         client_build_environment_for_requirements,
         extract_participant_credential,
         format_prebuild_requirements,
@@ -128,10 +161,14 @@ try:
         pending_participant_credential_requirement,
         resolve_prebuild_requirements,
         requirement_snapshot,
+        satisfied_setup_questions,
+        server_openai_api_key,
     )
 except ImportError:
     from prebuild_requirements import (  # type: ignore[no-redef]
         PREBUILD_REQUIREMENTS_POLICY,
+        PUBLIC_DATA_ACCESS_POLICY,
+        integration_catalog_prompt,
         client_build_environment_for_requirements,
         extract_participant_credential,
         format_prebuild_requirements,
@@ -139,6 +176,8 @@ except ImportError:
         pending_participant_credential_requirement,
         resolve_prebuild_requirements,
         requirement_snapshot,
+        satisfied_setup_questions,
+        server_openai_api_key,
     )
 
 try:
@@ -189,6 +228,21 @@ except ImportError:
         save_reference_file_attachment_result,
         save_reference_image_attachment_result,
     )
+
+try:
+    from .openai_model_policy import DEFAULT_APP_RUNTIME_MODEL, responses_model_parameters
+except ImportError:
+    from openai_model_policy import DEFAULT_APP_RUNTIME_MODEL, responses_model_parameters  # type: ignore[no-redef]
+
+try:
+    from .followup_process import run_followup_process
+except ImportError:
+    from followup_process import run_followup_process  # type: ignore[no-redef]
+
+try:
+    from .startup_validation import validate_startup_test_report, startup_test_failure_detail, startup_source_fingerprint, write_startup_stamp, has_valid_startup_stamp
+except ImportError:
+    from startup_validation import validate_startup_test_report, startup_test_failure_detail, startup_source_fingerprint, write_startup_stamp, has_valid_startup_stamp
 
 try:
     from .server_settings import (
@@ -317,15 +371,15 @@ def utc_now_compact() -> str:
 
 CODEX_ENGINE_CONTACT_MESSAGE = (
     "앱 생성 서버의 작업 엔진이 요청을 완료하지 못했어요. "
-    "같은 문제가 반복되면 담당자 이정민(010-5064-7903)에게 알려주세요."
+    "같은 문제가 반복되면 담당자 이정민(000-0000-0000)에게 알려주세요."
 )
 CODEX_ENGINE_AUTH_MESSAGE = (
     "앱 생성 서버의 작업 엔진 인증을 확인하지 못해 요청을 진행하지 못했어요. "
-    "담당자 이정민(010-5064-7903)에게 알려주세요."
+    "담당자 이정민(000-0000-0000)에게 알려주세요."
 )
 CODEX_ENGINE_QUOTA_MESSAGE = (
     "현재 앱 생성 작업 엔진의 사용 한도가 초과되어 요청을 진행하지 못했어요. "
-    "잠시 후 다시 시도하거나 담당자 이정민(010-5064-7903)에게 알려주세요."
+    "잠시 후 다시 시도하거나 담당자 이정민(000-0000-0000)에게 알려주세요."
 )
 
 
@@ -881,130 +935,8 @@ def make_answer_message(prompt: str) -> str:
     return "이 메시지는 바로 앱 빌드로 보내기보다 먼저 대화로 정리하는 편이 좋아 보여요. 원하는 앱의 목적, 핵심 화면, 꼭 필요한 기능을 조금 더 구체적으로 알려주세요."
 
 
-def detect_unsupported_android_request(prompt: str) -> Optional[str]:
-    normalized = normalize_whitespace(prompt)
-    lowered = normalized.lower()
-    unsupported_rules = [
-        (
-            any(token in normalized for token in ("빅스비", "Bixby", "bixby"))
-            and any(token in normalized for token in ("연동", "제어", "호출", "자동화", "실행", "트리거")),
-            "이 요청은 일반 안드로이드 앱으로 바로 제공하기 어려워요. 빅스비와의 깊은 연동이나 자동 제어는 삼성 전용 공개 범위와 기기별 정책 영향을 크게 받아서, 일반 Android 앱만으로 안정적으로 구현된다고 약속하기 어렵습니다. 대신 앱 내부 음성 명령이나 자체 AI 비서 흐름처럼 안드로이드에서 확실히 동작하는 방향으로 바꾸는 게 좋습니다.",
-        ),
-        (
-            any(token in lowered for token in ("private api", "비공개 api", "숨겨진 api", "hidden api")),
-            "이 요청은 비공개 API에 의존할 가능성이 커서 일반 안드로이드 앱으로 진행하면 배포와 안정성 문제가 생길 수 있어요. 공개 SDK나 공식 연동 방식으로 바꿔서 다시 정리해 주시면 가능한 범위로 설계해볼게요.",
-        ),
-        (
-            any(token in normalized for token in ("시스템 앱", "루팅", "root", "device owner", "디바이스 오너"))
-            and any(token in normalized for token in ("권한", "필수", "필요", "전제")),
-            "이 요청은 일반 사용자용 안드로이드 앱보다 시스템 권한이나 관리 권한이 필요한 방향에 가까워요. 그런 권한은 보통 일반 배포 앱에서 바로 쓸 수 없어서, 현재 서버가 만드는 일반 Android APK 범위로는 진행하기 어렵습니다.",
-        ),
-    ]
-    for matched, message in unsupported_rules:
-        if matched:
-            return message
-    return None
-
-
-def revise_prompt_for_supported_android_scope(prompt: str) -> Optional[dict[str, str]]:
-    normalized = normalize_whitespace(prompt)
-    if any(token in normalized for token in ("빅스비", "Bixby", "bixby")) and any(
-        token in normalized for token in ("연동", "제어", "호출", "자동화", "실행", "트리거")
-    ):
-        revised = prompt
-        replacements = (
-            ("제미나이, 빅스비 연동", "앱 내부 음성 입력"),
-            ("빅스비 연동", "앱 내부 음성 입력"),
-            ("빅스비와 연동해서", ""),
-            ("빅스비와 연동하여", ""),
-            ("빅스비로", "앱 내부 음성 입력으로"),
-        )
-        for old, new in replacements:
-            revised = revised.replace(old, new)
-        revised = re.sub(r"\(\s*앱 내부 음성 입력\s*\)", "(앱 내부 음성 입력)", revised)
-        revised = re.sub(r"\(\s*,\s*", "(", revised)
-        revised = re.sub(r"\s{2,}", " ", revised)
-        revised = re.sub(r"\n{3,}", "\n\n", revised).strip()
-        revised = normalize_whitespace(revised)
-        if revised and revised != normalized:
-            return {
-                "effective_user_prompt": revised,
-                "question": "빅스비 연동을 제외하고 앱 내부 음성 입력 기능으로 진행할까요?",
-                "message": "빅스비 연동은 일반 안드로이드 앱 범위에서 바로 제공하기 어려워요. 대신 앱 내부 음성 입력 기능으로 바꿔서 진행할 수 있어요.",
-                "summary": "지원되지 않는 연동을 제외한 명세로 진행할지 확인하고 있어요.",
-                "reason": "정책상 어려운 연동만 제외하면 같은 앱 명세로 계속 진행할 수 있어요.",
-            }
-    return None
-
-
-def build_supported_revision_confirmation_decision(
-    *,
-    task_id: str,
-    existing_task: bool,
-    existing_workspace_ready: bool,
-    user_prompt: str,
-    revised_prompt: str,
-    question: str,
-    message: str,
-    summary: str,
-    reason: str,
-) -> IntentDecision:
-    effective_prompt = normalize_whitespace(revised_prompt)
-    feature_points = extract_feature_points(revised_prompt)
-    acceptance_criteria = infer_acceptance_criteria(revised_prompt, feature_points)
-    primary_user_flow = infer_primary_user_flow(revised_prompt, feature_points, "")
-    app_name = infer_app_name(effective_prompt)
-    package_name = infer_package_name(app_name, task_id)
-    request_scope = "existing_app_modification" if existing_workspace_ready else "new_app"
-    return IntentDecision(
-        mode="ask_confirmation",
-        status="Pending Decision",
-        tool="ask_confirmation",
-        message=message,
-        summary=summary,
-        questions=[question],
-        reason=reason,
-        request_scope=request_scope,
-        requires_existing_task_context=False,
-        app_name=app_name,
-        package_name=package_name,
-        normalized_prompt=build_normalized_prompt(
-            app_name,
-            package_name,
-            effective_prompt,
-            feature_points,
-            primary_user_flow,
-            [],
-            acceptance_criteria,
-        ),
-        feature_points=feature_points,
-        primary_user_flow=primary_user_flow,
-        secondary_requirements=[],
-        secondary_scope_confirmed=False,
-        acceptance_criteria=acceptance_criteria,
-        effective_user_prompt=effective_prompt,
-        used_previous_pending_prompt=False,
-    )
-
-
 def build_clarification_questions(prompt: str) -> list[str]:
-    lowered = prompt.lower()
-    questions = [
-        "앱 이름을 어떻게 할까요?",
-        "첫 화면은 입력 중심으로 할까요, 목록이나 대시보드 중심으로 할까요?",
-        "등록한 항목은 작성만 있으면 될까요, 수정과 삭제도 같이 필요할까요?",
-        "검색, 필터, 알림 중 이번 버전에 꼭 필요한 기능이 있을까요?",
-        "앱을 다시 열었을 때 어떤 정보가 저장되어 있어야 할까요?",
-    ]
-    if "sns" in lowered or "대화" in lowered:
-        questions = [
-            "묶고 싶은 SNS나 메신저 종류는 무엇인가요?",
-            "한 화면 통합 피드로 볼까요, 서비스별 탭으로 나눌까요?",
-            "이번 버전은 보기 중심이면 될까요, 답장이나 작성 흐름도 필요할까요?",
-            "대화나 게시글을 검색하거나 즐겨찾기하는 기능도 필요할까요?",
-            "알림이나 새 메시지 표시가 이번 버전에 꼭 필요할까요?",
-        ]
-    return questions
+    return ["이 앱에서 사용자가 수행할 핵심 동작과 원하는 결과를 조금 더 알려주세요."]
 
 
 def build_existing_task_reference_questions() -> list[str]:
@@ -1033,32 +965,12 @@ def normalize_acceptance_criteria(items: Optional[list[Any]]) -> list[str]:
 
 
 def infer_acceptance_criteria(prompt: str, feature_points: list[str]) -> list[str]:
-    normalized_prompt = normalize_whitespace(prompt)
-    lowered = normalized_prompt.lower()
-    criteria: list[str] = []
-
-    def append(value: str) -> None:
-        text = normalize_whitespace(value)
-        if not text or text in criteria:
-            return
-        criteria.append(text)
-
-    for feature in feature_points[:4]:
-        cleaned = normalize_whitespace(feature)
-        if cleaned:
-            append(f"{cleaned} 기능이 실제로 동작해야 함")
-
-    if any(token in normalized_prompt for token in ("카메라", "촬영", "사진 찍", "사진 촬영", "스캔")):
-        append("카메라 촬영 또는 이미지 선택 흐름이 실제로 동작해야 함")
-    if "ocr" in lowered or any(token in normalized_prompt for token in ("문자 인식", "텍스트 추출", "영수증 인식")):
-        append("OCR 또는 문자 인식 결과가 자동으로 추출되어 앱 흐름에 반영돼야 함")
-    if any(token in normalized_prompt for token in ("AI", "공연 정보", "외부 정보", "추천", "분석", "조언", "상담", "요약", "분류", "불러오기", "조회")):
-        append("AI 또는 외부 정보 기능은 실제 서버/API 호출로 동작해야 함")
-    if any(token in normalized_prompt for token in ("저장", "기록", "히스토리", "목록 유지", "보관", "DB", "데이터 유지")):
-        append("입력한 데이터가 앱을 다시 열어도 유지되도록 저장돼야 함")
-
-    append("핵심 기능을 더미 데이터, 예시 문구, 수동 붙여넣기만으로 대체하면 안 됨")
-    return criteria[:8]
+    criteria = [
+        f"{normalize_whitespace(feature)} 기능이 요청한 조건대로 실제로 동작해야 함"
+        for feature in feature_points[:6] if normalize_whitespace(feature)
+    ]
+    criteria.append("사용자가 지정한 동작과 데이터 출처를 보존하고 결과를 더미 데이터로 대체하지 않아야 함")
+    return criteria
 
 
 def normalize_secondary_requirements(items: Optional[list[Any]]) -> list[str]:
@@ -1130,37 +1042,6 @@ def normalize_storage_mode(value: Any) -> str:
     return aliases.get(normalized, "unspecified")
 
 
-def infer_target_users(prompt: str) -> list[str]:
-    normalized = normalize_whitespace(prompt)
-    candidate_roles = (
-        "원장", "수강생", "학부모", "학생", "교사", "강사", "의사", "간호사", "환자",
-        "관리자", "직원", "고객", "보호자", "참가자", "운전자", "보행자", "판매자", "구매자",
-    )
-    return [role for role in candidate_roles if role in normalized][:5]
-
-
-def infer_storage_details(prompt: str) -> tuple[str, list[str]]:
-    normalized = normalize_whitespace(prompt)
-    lowered = normalized.lower()
-    server_markers = (
-        "여러 사용자", "사용자 간", "공유", "동기화", "여러 기기", "다중 기기", "계정",
-        "로그인", "서버", "클라우드",
-    )
-    local_markers = (
-        "저장", "기록", "히스토리", "보관", "목록 유지", "메모", "즐겨찾기", "체크리스트",
-        "달력", "일정", "일기", "가계부", "진도", "출석",
-    )
-    storage_mode = "server" if any(marker in lowered for marker in server_markers) else (
-        "local" if any(marker in lowered for marker in local_markers) else "none"
-    )
-    stored_data = [
-        item
-        for item in extract_feature_points(prompt)
-        if any(marker in item.lower() for marker in local_markers + server_markers)
-    ][:6]
-    return storage_mode, stored_data
-
-
 def infer_key_screens(prompt: str, feature_points: list[str]) -> list[str]:
     normalized = normalize_whitespace(prompt)
     screen_names: list[str] = []
@@ -1188,41 +1069,6 @@ def infer_primary_user_flow(prompt: str, feature_points: list[str], app_name: st
         .strip()
     )
     return normalize_whitespace(first_line)
-
-
-def build_scope_clarification_questions(
-    prompt: str,
-    app_name: str,
-    primary_user_flow: str,
-    secondary_requirements: Optional[list[str]] = None,
-) -> list[str]:
-    combined_text = " ".join(
-        filter(
-            None,
-            [
-                normalize_whitespace(prompt).lower(),
-                normalize_whitespace(app_name).lower(),
-                normalize_whitespace(primary_user_flow).lower(),
-                " ".join(item.lower() for item in normalize_secondary_requirements(secondary_requirements)),
-            ],
-        )
-    )
-    if any(token in combined_text for token in ("메모", "노트", "일기")):
-        return [
-            "메모 작성만 있으면 될까요, 수정과 삭제도 같이 필요할까요?",
-            "검색이나 폴더·태그 같은 정리 기능도 이번에 필요할까요?",
-            "첫 화면은 메모 목록으로 할까요, 빠른 작성 화면으로 할까요?",
-            "앱을 다시 열었을 때 메모가 유지되어야 할까요?",
-            "중요 메모 고정이나 즐겨찾기도 이번 버전에 필요할까요?",
-        ]
-
-    return [
-        "기본 등록 기능만 있으면 될까요, 수정과 삭제도 같이 필요할까요?",
-        "첫 화면은 입력 중심으로 할까요, 목록이나 대시보드 중심으로 할까요?",
-        "검색, 필터, 알림 중 이번에 꼭 필요한 보조 기능이 있을까요?",
-        "앱을 다시 열었을 때 어떤 정보가 저장되어 있어야 할까요?",
-        "목록 정렬이나 즐겨찾기 같은 관리 기능도 필요할까요?",
-    ]
 
 
 def build_normalized_prompt(
@@ -1313,7 +1159,7 @@ def should_preserve_unbuilt_new_app_scope(
         return False
     if looks_like_existing_app_reference(prompt):
         return False
-    return used_previous_pending_prompt or bool(previous_state.get("awaiting_confirmation"))
+    return used_previous_pending_prompt or bool(previous_state.get("awaiting_confirmation")) or bool(previous_state.get("analysis_failed"))
 
 
 def effective_followup_request_scope(
@@ -1350,21 +1196,7 @@ def build_summary_clauses(feature_points: list[str], app_name: str) -> list[str]
         if not clause or clause == app_name:
             continue
 
-        lowered = clause.lower()
         normalized_clause = clause
-        if "로그인은 없" in clause or "로그인 없이" in clause or "로그인 필요 없" in clause or "로그인 없음" in clause:
-            normalized_clause = "로그인 없음"
-        elif "로그인" in clause and ("필요" in clause or "넣" in clause or "사용" in clause):
-            normalized_clause = "로그인 기능"
-        elif any(token in clause for token in ("내부 저장", "로컬 저장", "기기 저장")):
-            normalized_clause = "내부 저장 기능"
-        elif "저장" in clause or "기록" in clause:
-            normalized_clause = "데이터 저장 기능"
-        elif "알림" in clause:
-            normalized_clause = "알림 기능"
-        elif "다크모드" in lowered or "다크 모드" in lowered:
-            normalized_clause = "다크모드"
-
         normalized_clause = normalized_clause.strip(" .,!?:;-")
         if not normalized_clause or normalized_clause in seen:
             continue
@@ -1524,16 +1356,13 @@ def build_intent_decision(
     resolved_primary_user_flow = normalize_whitespace(primary_user_flow) or infer_primary_user_flow(raw_effective_prompt, feature_points, app_name)
     resolved_secondary_requirements = normalize_secondary_requirements(secondary_requirements)
     resolved_acceptance_criteria = normalize_acceptance_criteria(acceptance_criteria)
-    resolved_target_users = normalize_target_users(target_users) or infer_target_users(raw_effective_prompt)
+    resolved_target_users = normalize_target_users(target_users)
     resolved_key_screens = normalize_prompt_items(key_screens, max_items=6) or infer_key_screens(
         raw_effective_prompt,
         feature_points,
     )
-    inferred_storage_mode, inferred_stored_data = infer_storage_details(raw_effective_prompt)
     resolved_storage_mode = normalize_storage_mode(storage_mode)
-    if resolved_storage_mode == "unspecified":
-        resolved_storage_mode = inferred_storage_mode
-    resolved_stored_data = normalize_prompt_items(stored_data, max_items=6) or inferred_stored_data
+    resolved_stored_data = normalize_prompt_items(stored_data, max_items=6)
     resolved_prebuild_requirements = [
         dict(item)
         for item in (prebuild_requirements or [])
@@ -1751,6 +1580,11 @@ def build_prepared_generation_prompt(decision: IntentDecision) -> str:
         implementation_plan = normalize_whitespace(str(requirement.get("implementation_plan") or ""))
         if implementation_plan:
             contract_parts.append(f"구현 방법: {implementation_plan}")
+        source_urls = normalize_prompt_items(requirement.get("source_urls"), max_items=4)
+        if source_urls:
+            contract_parts.append("데이터 출처: " + ", ".join(source_urls))
+        if requirement.get("access_method"):
+            contract_parts.append("데이터 접근 방식: " + str(requirement["access_method"]))
         if execution_location:
             contract_parts.append(f"실행 위치: {execution_location}")
         if client_env_names:
@@ -1760,7 +1594,7 @@ def build_prepared_generation_prompt(decision: IntentDecision) -> str:
             contract_parts.append(
                 "작업 엔진에서 실제 값이 보이지 않아도 빈 값으로 대체하거나 실패 처리하지 말고, 해당 설정을 읽는 코드만 구현한다."
             )
-            if all(name in {"OPENWEATHER_API_KEY", "DATA_GO_KR_SERVICE_KEY"} for name in client_env_names):
+            if requirement.get("client_config_transport") == "build_config":
                 contract_parts.append(
                     "앱 코드에서는 같은 이름의 BuildConfig 필드를 사용한다."
                 )
@@ -1769,7 +1603,10 @@ def build_prepared_generation_prompt(decision: IntentDecision) -> str:
             implementation_lines.append(" / ".join(contract_parts))
         elif resolution == "advisory":
             steps = normalize_prompt_items(requirement.get("setup_steps"), max_items=5)
-            advisory_lines.append(" / ".join([*contract_parts, *steps]))
+            note = normalize_whitespace(str(requirement.get("security_note") or ""))
+            advisory_lines.append(" / ".join([
+                *contract_parts, *steps, *([f"이용 안내: {note}"] if note else []),
+            ]))
         else:
             integration_lines.append(" / ".join(contract_parts))
     add_list_section("자동 구현 사항", implementation_lines)
@@ -1787,8 +1624,9 @@ def build_prebuild_requirements_review_decision(
     known_requirement_ids: Optional[set[str]] = None,
     environment: Optional[Mapping[str, str]] = None,
 ) -> IntentDecision:
-    if decision.mode != "build":
+    if decision.mode not in {"build", "ask_confirmation"}:
         return decision
+    raw_requirements = decision.prebuild_requirements
     requirements = resolve_prebuild_requirements(
         decision.effective_user_prompt,
         decision.prebuild_requirements if (
@@ -1798,7 +1636,27 @@ def build_prebuild_requirements_review_decision(
         package_name=decision.package_name,
     )
     decision = replace(decision, prebuild_requirements=requirements)
+    if decision.mode == "ask_confirmation":
+        satisfied = satisfied_setup_questions(raw_requirements, requirements)
+        remaining = [q for q in decision.questions if normalize_whitespace(q) not in satisfied]
+        if len(remaining) == len(decision.questions):
+            return decision
+        decision = replace(decision, questions=remaining,
+                           message="앱의 동작에 대해 몇 가지만 확인할게요.", summary="")
+        if remaining:
+            return decision
+        decision = replace(
+            decision, mode="build", status="Queued", tool="create_app",
+            message="서버에 등록된 연결 설정을 사용해 요청을 진행할게요.",
+            summary="", confirmation_action="", confirmation_payload="",
+        )
     missing_requirements = missing_blocking_requirements(requirements)
+    if any(item.get("provider_id") == "openai" for item in missing_requirements):
+        return replace(
+            decision, mode="answer_question", status="Failed", tool="answer_question", questions=[],
+            message="서버의 AI 연결 설정을 사용할 수 없어 앱 생성을 시작하지 못했어요. 담당자의 서버 설정 확인이 필요해요. 입력한 요청과 첨부파일은 저장되어 있어요.",
+            summary="", confirmation_action="", confirmation_payload="", prepared_prompt="",
+        )
     # Keep legacy acknowledgement arguments compatible with existing callers,
     # but only an unresolved dependency can interrupt generation now.
     if missing_requirements:
@@ -1833,7 +1691,7 @@ def build_initial_prompt_review_decision(
     prerequisite_reviewed: bool = False,
     environment: Optional[Mapping[str, str]] = None,
 ) -> IntentDecision:
-    if decision.request_scope != "new_app" or decision.mode != "build":
+    if decision.request_scope != "new_app" or decision.mode not in {"build", "ask_confirmation"}:
         return decision
     decision = build_prebuild_requirements_review_decision(
         decision,
@@ -2095,32 +1953,8 @@ def fallback_decide_intent(
             request_scope=followup_scope,
             requires_existing_task_context=requires_existing_task_context,
         )
-    unsupported_message = detect_unsupported_android_request(prompt)
-    supported_revision = revise_prompt_for_supported_android_scope(prompt)
 
-    if supported_revision and looks_like_build_request(prompt, existing_task):
-        return build_supported_revision_confirmation_decision(
-            task_id=task_id,
-            existing_task=existing_task,
-            existing_workspace_ready=existing_workspace_ready,
-            user_prompt=prompt,
-            revised_prompt=supported_revision["effective_user_prompt"],
-            question=supported_revision["question"],
-            message=supported_revision["message"],
-            summary=supported_revision["summary"],
-            reason=supported_revision["reason"],
-        )
 
-    if unsupported_message and looks_like_build_request(prompt, existing_task):
-        return build_intent_decision(
-            mode="answer_question",
-            task_id=task_id,
-            existing_task=existing_task,
-            existing_workspace_ready=existing_workspace_ready,
-            user_prompt=prompt,
-            reason="요청한 기능이 일반 안드로이드 앱 범위나 공개 연동 정책을 벗어날 가능성이 있어 바로 빌드하지 않았어요.",
-            assistant_message=unsupported_message,
-        )
 
     if (
         existing_task
@@ -2223,15 +2057,32 @@ def run_openai_structured_agent(
     schema_name: str,
     instructions: str,
     user_content: Optional[list[dict[str, Any]]] = None,
+    deadline: Optional[float] = None,
+    on_failure: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> Optional[dict[str, Any]]:
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    def report_failure(diagnostic: dict[str, Any]) -> None:
+        diagnostic = {"schema_name": schema_name, "model": settings.intent_agent_model, **diagnostic}
+        logging.getLogger(__name__).warning(
+            "Structured analysis failed: schema=%s kind=%s attempt=%s status=%s retry=%s",
+            schema_name, diagnostic.get("error_kind"), diagnostic.get("attempt"),
+            diagnostic.get("http_status"), diagnostic.get("will_retry"),
+        )
+        if on_failure:
+            on_failure(diagnostic)
+
+    api_key = os.getenv("OPENAI_API_KEY", "").strip() or settings.app_runtime_api_key
     if not api_key:
+        report_failure({"error_kind": "missing_api_key", "attempt": 0, "retryable": False, "will_retry": False})
         return None
     request_started_at = time.monotonic()
 
     base_url = os.getenv("OPENAI_RESPONSES_URL", "https://api.openai.com/v1/responses").strip() or "https://api.openai.com/v1/responses"
     payload = {
         "model": settings.intent_agent_model,
+        **responses_model_parameters(
+            settings.intent_agent_model,
+            reasoning_effort=settings.intent_agent_reasoning_effort,
+        ),
         "instructions": instructions,
         "input": [
             {
@@ -2250,40 +2101,39 @@ def run_openai_structured_agent(
         },
     }
 
-    try:
-        with httpx.Client(
-            timeout=httpx.Timeout(
-                timeout=float(settings.intent_agent_timeout_seconds),
-                connect=min(10.0, float(settings.intent_agent_timeout_seconds)),
-            )
-        ) as client:
-            response = client.post(
-                base_url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            response.raise_for_status()
-    except (httpx.HTTPError, ValueError):
-        return None
+    def parse_response(response: httpx.Response) -> tuple[dict[str, Any], dict[str, Any], str]:
+        try:
+            response_payload = response.json()
+        except ValueError as exc:
+            raise StructuredAgentFailure("invalid_response_json", retryable=True, details={"raw_response": response.text}) from exc
+        if not isinstance(response_payload, dict):
+            raise StructuredAgentFailure("invalid_response_json", retryable=True, details={"raw_response": response_payload})
+        output_text = extract_response_output_text(response_payload)
+        details = {"raw_response": response_payload, "request_id": response.headers.get("x-request-id", "")}
+        if response_payload.get("status") in {"failed", "cancelled", "incomplete", "queued", "in_progress"}:
+            raise StructuredAgentFailure("incomplete_response", retryable=response_payload.get("status") == "incomplete", details=details)
+        if not output_text:
+            raise StructuredAgentFailure("empty_output", retryable=response_payload.get("status") != "failed", details=details)
+        try:
+            result = json.loads(output_text)
+        except ValueError as exc:
+            raise StructuredAgentFailure("invalid_output_json", retryable=True, details=details) from exc
+        if not isinstance(result, dict):
+            raise StructuredAgentFailure("invalid_output_json", retryable=True, details=details)
+        if any(name not in result for name in schema.get("required", [])):
+            raise StructuredAgentFailure("invalid_structured_output", retryable=True, details=details)
+        return result, response_payload, output_text
 
-    try:
-        response_payload = response.json()
-    except json.JSONDecodeError:
+    parsed = run_request_with_recovery(
+        url=base_url, api_key=api_key, payload=payload,
+        timeout_seconds=float(settings.intent_agent_timeout_seconds),
+        deadline=deadline if deadline is not None else request_started_at + settings.intent_agent_total_timeout_seconds,
+        max_retries=settings.intent_agent_max_retries,
+        parse_response=parse_response, on_failure=report_failure,
+    )
+    if parsed is None:
         return None
-
-    output_text = extract_response_output_text(response_payload)
-    if not output_text:
-        return None
-
-    try:
-        result = json.loads(output_text)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(result, dict):
-        return None
+    result, response_payload, output_text = parsed
     enriched_result = dict(result)
     enriched_result["__agent_meta"] = {
         "model": settings.intent_agent_model,
@@ -2429,14 +2279,12 @@ def materialize_conversation_spec_payload(
     primary_user_flow = normalize_whitespace(str(payload.get("primary_user_flow") or ""))
     if contains_conversation_placeholder(primary_user_flow):
         primary_user_flow = infer_primary_user_flow(participant_text, feature_points, app_name)
-    storage_mode, stored_data = infer_storage_details(participant_text)
     materialized = {
         **payload,
         "app_name": app_name,
         "effective_user_prompt": standalone_prompt,
         "primary_user_flow": primary_user_flow,
-        "target_users": normalize_target_users(payload.get("target_users"))
-        or infer_target_users(participant_text),
+        "target_users": normalize_target_users(payload.get("target_users")),
         "key_screens": normalize_prompt_items(payload.get("key_screens"), max_items=6),
         "core_features": normalize_prompt_items(payload.get("core_features"), max_items=8),
         "storage_mode": normalize_storage_mode(payload.get("storage_mode")),
@@ -2450,10 +2298,6 @@ def materialize_conversation_spec_payload(
         contains_conversation_placeholder(item) for item in materialized["core_features"]
     ):
         materialized["core_features"] = feature_points[:8]
-    if materialized["storage_mode"] == "unspecified":
-        materialized["storage_mode"] = storage_mode
-    if not materialized["stored_data"]:
-        materialized["stored_data"] = stored_data
     criteria = normalize_acceptance_criteria(payload.get("acceptance_criteria"))
     if not criteria or any(contains_conversation_placeholder(item) for item in criteria):
         materialized["acceptance_criteria"] = infer_acceptance_criteria(participant_text, feature_points)
@@ -2474,7 +2318,10 @@ def run_spec_clarification_agent(
     reference_attachments: Optional[list[dict[str, str]]] = None,
     conversation_history: Optional[list[dict[str, Any]]] = None,
     prebuild_review_only: bool = False,
+    on_failure: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> Optional[dict[str, Any]]:
+    # Initial analysis and standalone rewriting share the host request's budget.
+    deadline = time.monotonic() + settings.intent_agent_total_timeout_seconds
     normalized_reference_image_name = normalize_reference_image_name(reference_image_name)
     normalized_reference_image_base64 = normalize_reference_image_base64(reference_image_base64)
     attachment_metadata = [
@@ -2498,6 +2345,15 @@ def run_spec_clarification_agent(
         "reference_image_attached": bool(normalized_reference_image_base64),
         "reference_image_name": normalized_reference_image_name,
         "reference_attachments": attachment_metadata,
+        "server_capabilities": {
+            "llm": {
+                "provider_id": "openai",
+                "available": bool(settings.app_runtime_api_key),
+                "credential_owner": "server",
+                "participant_key_registration": False,
+                "implementation": "VibeLlmClient via the existing VibeFactory server proxy",
+            },
+        },
     }
     schema = {
         "type": "object",
@@ -2578,6 +2434,9 @@ def run_spec_clarification_agent(
                     "additionalProperties": False,
                     "required": [
                         "id",
+                        "provider_id",
+                        "access_method",
+                        "source_urls",
                         "title",
                         "type",
                         "reason",
@@ -2593,6 +2452,9 @@ def run_spec_clarification_agent(
                     ],
                     "properties": {
                         "id": {"type": "string"},
+                        "provider_id": {"type": "string"},
+                        "access_method": {"type": "string", "enum": ["undecided", "local", "public_http", "public_web", "authenticated_api", "existing_runtime"]},
+                        "source_urls": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
                         "title": {"type": "string"},
                         "type": {
                             "type": "string",
@@ -2625,7 +2487,7 @@ def run_spec_clarification_agent(
                         "setup_url": {"type": "string"},
                         "security_note": {"type": "string"},
                         "resolution": {"type": "string", "enum": ["implementation", "clarification", "external_setup", "advisory"]},
-                        "capability": {"type": "string", "enum": ["none", "local_app", "shared_records", "public_http"]},
+                        "capability": {"type": "string", "enum": ["none", "local_app", "shared_records", "public_http", "public_web"]},
                         "implementation_plan": {"type": "string"},
                         "question": {"type": "string"},
                     },
@@ -2670,13 +2532,14 @@ Rules:
 - In that case use mode=answer_question and explain clearly in Korean that the request is not feasible as a normal Android app, and briefly explain why. Suggest a nearby feasible alternative when helpful.
 - If a single unsupported feature can simply be removed or replaced while preserving the rest of the same new app request, prefer mode=ask_confirmation instead of mode=answer_question.
 - In that case, set effective_user_prompt to the revised buildable request, ask one short Korean confirmation question such as whether to proceed without that unsupported feature, and keep the rest of the app context intact.
-- Examples of likely-infeasible requests include deep Bixby integration or device-vendor/private assistant control that depends on private or policy-restricted capabilities.
+- Evaluate the exact requested behavior, public interfaces and device capabilities. A brand name, a comparison, or an explicitly excluded capability alone is not evidence that the app is infeasible. Preserve the user's constraints rather than rewriting named features by keyword.
 - For every build or ask_confirmation result, inspect the requested features for material pre-build requirements and fill prebuild_requirements.
 - Include real external dependencies or unresolved user-visible choices before showing the final generation prompt. Apply the pre-build requirement policy below to distinguish implementation work from external setup.
 - Do not ask a participant to register an Android package name, signing certificate, OAuth redirect, service account, payment account, or provider application. Those are researcher-managed setup items.
-- A provider that only requires the participant to create an account and issue a standalone research API key may ask the participant to enter that key in the VibeFactory chat. The server handles storage and build injection; never copy an entered key into your output.
+- OpenAI credentials are server-managed. Never ask the participant to issue or register an OpenAI API key, account or billing setup. Use the existing VibeLlmClient proxy and consult server_capabilities for its availability. Other explicitly participant-managed catalog providers may register a standalone research key in chat; never copy a key into your output.
 - Do not add ordinary Android runtime permissions such as camera or location by themselves unless the request also requires a special Settings screen grant, background access, policy-sensitive access, or unavailable hardware.
-- Use a stable catalog id when it applies: openai, google_maps_platform, firebase, supabase, google_oauth, weather, public_data_portal, email_delivery, sms_delivery, payments, kakao_platform, naver_platform, youtube_data.
+- Give each requirement a stable id. Select provider_id only when that provider's actual service is needed. These are installed adapters, not defaults for app categories:
+{integration_catalog_prompt()}
 - For an unknown provider or requirement, use a short lowercase id and provide concrete Korean setup_steps. Never invent an API key or claim an account is already configured.
 - Set blocking=true only for an unresolved external dependency or a material user-visible choice. Ordinary implementation, available built-in hardware, runtime permission flows and usage advisories have blocking=false; their implementation belongs to the coding agent.
 - API keys, passwords, tokens, and OAuth secrets must never appear in any returned field. Use the registration policy for the selected provider; never request unsupported secrets in chat.
@@ -2785,6 +2648,10 @@ Use mode=build when prerequisites can be determined; use ask_confirmation only f
         },
     ]
     if normalized_reference_image_base64:
+        reference_mime_type = (
+            first_reference_image_attachment(normalize_reference_attachments(reference_attachments or [])).get("mime_type")
+            or f"image/{infer_reference_image_suffix(normalized_reference_image_name).lstrip('.')}"
+        )
         user_content.append(
             {
                 "type": "input_text",
@@ -2797,7 +2664,7 @@ Use mode=build when prerequisites can be determined; use ask_confirmation only f
         user_content.append(
             {
                 "type": "input_image",
-                "image_url": f"data:image/{infer_reference_image_suffix(normalized_reference_image_name).lstrip('.')};base64,{normalized_reference_image_base64}",
+                "image_url": f"data:{reference_mime_type};base64,{normalized_reference_image_base64}",
             }
         )
 
@@ -2807,6 +2674,8 @@ Use mode=build when prerequisites can be determined; use ask_confirmation only f
         schema_name="spec_clarification_decision",
         instructions=agent_prompt,
         user_content=user_content,
+        deadline=deadline,
+        on_failure=on_failure,
     )
     normalized_history = conversation_history or []
     if not spec_payload_needs_standalone_rewrite(result, normalized_history):
@@ -2832,6 +2701,8 @@ Rejected result:
         schema_name="spec_clarification_decision_repair",
         instructions=repair_instructions,
         user_content=user_content,
+        deadline=deadline,
+        on_failure=on_failure,
     )
     if repaired and not spec_payload_needs_standalone_rewrite(repaired, normalized_history):
         return repaired
@@ -2849,6 +2720,42 @@ Rejected result:
     return materialized
 
 
+def build_spec_analysis_failure_decision(
+    *, task_id: str, prompt: str, existing_task: bool = False,
+    existing_workspace_ready: bool = False, effective_user_prompt: str = "",
+    diagnostic: Optional[dict[str, Any]] = None,
+) -> IntentDecision:
+    diagnostic = diagnostic or {}
+    kind = str(diagnostic.get("error_kind") or "analysis_unavailable")
+    action = "수정" if existing_workspace_ready else "앱 생성"
+    if kind == "quota_exceeded":
+        cause = "요청 분석 서비스의 이용 한도에 도달했어요. 서버 설정 확인이 필요해요."
+    elif kind == "missing_api_key" or (kind == "http_error" and diagnostic.get("http_status") in {400, 401, 403, 404, 422}):
+        cause = "요청 분석 서비스의 연결 설정을 확인하지 못했어요. 서버 설정 확인이 필요해요."
+    else:
+        cause = "요청 분석을 완료하지 못했어요. 잠시 후 같은 채팅방에서 다시 보내 주세요."
+    return replace(build_intent_decision(
+        mode="answer_question", task_id=task_id, existing_task=existing_task,
+        existing_workspace_ready=existing_workspace_ready, user_prompt=prompt,
+        effective_user_prompt=effective_user_prompt or prompt,
+        request_scope="existing_app_modification" if existing_workspace_ready else "new_app",
+        assistant_message=f"{cause}\n{action}은 시작되지 않았고, 입력한 내용과 첨부파일은 저장되어 있어요.",
+        reason=f"명세 분석 서비스 실패: {kind}",
+    ), status="Failed")
+
+
+def record_spec_analysis_failure(db: "Database", task_id: str, diagnostic: dict[str, Any]) -> None:
+    raw_response = diagnostic.get("raw_response")
+    log_agent_output_event(
+        db, task_id, agent_name=str(diagnostic.get("schema_name") or "spec_clarification_agent"),
+        model=str(diagnostic.get("model") or ""),
+        raw_output_text=json.dumps(raw_response, ensure_ascii=False) if raw_response is not None else "",
+        parsed_result={"analysis_failure": {key: value for key, value in diagnostic.items() if key != "raw_response"}},
+        usage=parse_response_usage_payload(raw_response) if isinstance(raw_response, dict) else {},
+        raw_response={"diagnostic": diagnostic}, status="failed",
+    )
+
+
 def decide_intent(
     prompt: str,
     task_id: str,
@@ -2864,6 +2771,13 @@ def decide_intent(
     db: Optional["Database"] = None,
 ) -> IntentDecision:
     previous_state = previous_conversation_state or {}
+    analysis_failures: list[dict[str, Any]] = []
+
+    def on_analysis_failure(diagnostic: dict[str, Any]) -> None:
+        analysis_failures.append(diagnostic)
+        if db:
+            record_spec_analysis_failure(db, task_id, diagnostic)
+
     pending_prompt = normalize_whitespace(str(previous_state.get("pending_user_prompt") or ""))
     pending_acceptance_criteria = normalize_acceptance_criteria(previous_state.get("pending_acceptance_criteria"))
     pending_questions = [
@@ -2873,7 +2787,7 @@ def decide_intent(
     ]
     previous_request_scope = normalize_whitespace(str(previous_state.get("request_scope") or ""))
     requires_existing_task_context = bool(previous_state.get("requires_existing_task_context"))
-    if existing_task and looks_like_runtime_repair_request(prompt):
+    if existing_task and existing_workspace_ready and looks_like_runtime_repair_request(prompt):
         return build_intent_decision(
             mode="build",
             task_id=task_id,
@@ -2936,6 +2850,7 @@ def decide_intent(
             reference_image_base64=reference_image_base64,
             reference_attachments=reference_attachments,
             conversation_history=conversation_history,
+            on_failure=on_analysis_failure,
         )
         if spec_payload:
             agent_meta = spec_payload.get("__agent_meta") if isinstance(spec_payload.get("__agent_meta"), dict) else None
@@ -2978,36 +2893,12 @@ def decide_intent(
                 if isinstance(item, dict)
             ][:8] if isinstance(spec_payload.get("prebuild_requirements"), list) else None
             if spec_mode in {"build", "ask_confirmation"} and spec_prebuild_requirements is None and not settings.mock_codex:
-                return build_intent_decision(
-                    mode="ask_confirmation", task_id=task_id, existing_task=existing_task,
-                    existing_workspace_ready=existing_workspace_ready, user_prompt=prompt,
+                on_analysis_failure({"error_kind": "invalid_structured_output", "retryable": True, "will_retry": False, "model": settings.intent_agent_model})
+                return build_spec_analysis_failure_decision(
+                    task_id=task_id, existing_task=existing_task,
+                    existing_workspace_ready=existing_workspace_ready, prompt=prompt,
                     effective_user_prompt=pending_prompt or prompt,
-                    questions=["요청의 연동 조건을 확인하지 못했어요. 잠시 후 요청을 다시 보내 주세요."],
-                    reason="명세 분석 결과에 현재 사전조건 목록이 없습니다. 단어 검색으로 외부 설정을 확정하지 않습니다.",
-                )
-            supported_revision = revise_prompt_for_supported_android_scope(prompt)
-            if supported_revision and looks_like_build_request(prompt, existing_task):
-                return build_supported_revision_confirmation_decision(
-                    task_id=task_id,
-                    existing_task=existing_task,
-                    existing_workspace_ready=existing_workspace_ready,
-                    user_prompt=prompt,
-                    revised_prompt=supported_revision["effective_user_prompt"],
-                    question=supported_revision["question"],
-                    message=supported_revision["message"],
-                    summary=supported_revision["summary"],
-                    reason=supported_revision["reason"],
-                )
-            unsupported_message = detect_unsupported_android_request(prompt)
-            if unsupported_message and looks_like_build_request(prompt, existing_task):
-                return build_intent_decision(
-                    mode="answer_question",
-                    task_id=task_id,
-                    existing_task=existing_task,
-                    existing_workspace_ready=existing_workspace_ready,
-                    user_prompt=prompt,
-                    reason="요청한 기능이 일반 안드로이드 앱 범위나 공개 연동 정책을 벗어날 가능성이 있어 바로 빌드하지 않았어요.",
-                    assistant_message=unsupported_message,
+                    diagnostic=analysis_failures[-1],
                 )
             if spec_mode == "answer_question":
                 structured_effective_prompt = normalize_whitespace(str(spec_payload.get("effective_user_prompt") or prompt))
@@ -3154,37 +3045,6 @@ def decide_intent(
                         stored_data=spec_stored_data,
                         prebuild_requirements=spec_prebuild_requirements,
                     )
-                if request_scope == "new_app" and not spec_secondary_scope_confirmed:
-                    forced_questions = questions or build_scope_clarification_questions(
-                        prompt,
-                        spec_app_name,
-                        spec_primary_user_flow,
-                        spec_secondary_requirements,
-                    )
-                    return build_intent_decision(
-                        mode="ask_confirmation",
-                        task_id=task_id,
-                        existing_task=existing_task,
-                        existing_workspace_ready=existing_workspace_ready,
-                        user_prompt=prompt,
-                        effective_user_prompt=effective_user_prompt_raw or prompt,
-                        questions=forced_questions,
-                        reason="앱을 만들기 전에 1차 핵심 흐름과 2차 고도화 요구를 함께 확정하고 있어요.",
-                        used_previous_pending_prompt=used_previous_pending_request,
-                        request_scope=request_scope,
-                        requires_existing_task_context=bool(spec_payload.get("requires_existing_task_context")),
-                        suggested_app_name=spec_app_name,
-                        primary_user_flow=spec_primary_user_flow,
-                        secondary_requirements=spec_secondary_requirements,
-                        secondary_scope_confirmed=False,
-                        acceptance_criteria=spec_acceptance_criteria,
-                        core_features=spec_core_features,
-                        target_users=spec_target_users,
-                        key_screens=spec_key_screens,
-                        storage_mode=spec_storage_mode,
-                        stored_data=spec_stored_data,
-                        prebuild_requirements=spec_prebuild_requirements,
-                    )
                 return build_intent_decision(
                     mode=spec_mode,
                     task_id=task_id,
@@ -3216,12 +3076,11 @@ def decide_intent(
                 )
 
     if settings and settings.intent_agent_enabled and not settings.mock_codex:
-        return build_intent_decision(
-            mode="ask_confirmation", task_id=task_id, existing_task=existing_task,
-            existing_workspace_ready=existing_workspace_ready, user_prompt=prompt,
+        return build_spec_analysis_failure_decision(
+            task_id=task_id, existing_task=existing_task,
+            existing_workspace_ready=existing_workspace_ready, prompt=prompt,
             effective_user_prompt=pending_prompt or prompt,
-            questions=["요청 내용을 확인하는 중 일시적인 문제가 생겼어요. 잠시 후 요청을 다시 보내 주세요."],
-            reason="명세 분석을 완료하지 못했습니다. 연동 필요 여부를 단어 검색으로 확정하지 않습니다.",
+            diagnostic=analysis_failures[-1] if analysis_failures else None,
         )
     return fallback_decide_intent(
         prompt,
@@ -3297,6 +3156,7 @@ class AppDataDatabase:
                 ON app_data_records(task_id, collection, owner_id, deleted_at)
                 """
             )
+            initialize_app_data_history(connection)
             connection.commit()
 
     def serialize_record(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -3345,7 +3205,6 @@ class AppDataDatabase:
                     ),
                 ),
             )
-            connection.commit()
             row = connection.execute(
                 """
                 SELECT record_id, task_id, package_name, collection, owner_id,
@@ -3355,7 +3214,10 @@ class AppDataDatabase:
                 """,
                 (record_id,),
             ).fetchone()
-        return self.serialize_record(row)
+            result = self.serialize_record(row)
+            append_app_data_history(connection, "create", None, result)
+            connection.commit()
+        return result
 
     def list_records(
         self,
@@ -3430,18 +3292,21 @@ class AppDataDatabase:
         data: dict[str, Any],
         replace: bool,
     ) -> Optional[dict[str, Any]]:
-        existing = self.get_record(
-            task_id=task_id,
-            package_name=package_name,
-            collection=collection,
-            record_id=record_id,
-        )
-        if not existing:
-            return None
-        merged_data = data if replace else {**existing["data"], **data}
-        resolved_owner_id = owner_id or str(existing.get("owner_id") or "")
-        now = utc_now_iso()
         with self.connect() as connection:
+            # Serialize the read/merge/write and its history, including concurrent partial updates.
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT * FROM app_data_records
+                   WHERE record_id = ? AND task_id = ? AND package_name = ? AND collection = ?
+                     AND deleted_at IS NULL""",
+                (record_id, task_id, package_name, collection),
+            ).fetchone()
+            if row is None:
+                return None
+            existing = self.serialize_record(row)
+            merged_data = data if replace else {**existing["data"], **data}
+            resolved_owner_id = owner_id or str(existing.get("owner_id") or "")
+            now = utc_now_iso()
             connection.execute(
                 """
                 UPDATE app_data_records
@@ -3459,13 +3324,11 @@ class AppDataDatabase:
                     collection,
                 ),
             )
+            row = connection.execute("SELECT * FROM app_data_records WHERE record_id = ?", (record_id,)).fetchone()
+            result = self.serialize_record(row)
+            append_app_data_history(connection, "update", existing, result)
             connection.commit()
-        return self.get_record(
-            task_id=task_id,
-            package_name=package_name,
-            collection=collection,
-            record_id=record_id,
-        )
+        return result
 
     def delete_record(
         self,
@@ -3475,9 +3338,19 @@ class AppDataDatabase:
         collection: str,
         record_id: str,
     ) -> bool:
-        now = utc_now_iso()
         with self.connect() as connection:
-            cursor = connection.execute(
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT * FROM app_data_records
+                   WHERE record_id = ? AND task_id = ? AND package_name = ? AND collection = ?
+                     AND deleted_at IS NULL""",
+                (record_id, task_id, package_name, collection),
+            ).fetchone()
+            if row is None:
+                return False
+            existing = self.serialize_record(row)
+            now = utc_now_iso()
+            connection.execute(
                 """
                 UPDATE app_data_records
                 SET deleted_at = ?, updated_at = ?
@@ -3486,8 +3359,10 @@ class AppDataDatabase:
                 """,
                 (now, now, record_id, task_id, package_name, collection),
             )
+            row = connection.execute("SELECT * FROM app_data_records WHERE record_id = ?", (record_id,)).fetchone()
+            append_app_data_history(connection, "delete", existing, self.serialize_record(row))
             connection.commit()
-        return cursor.rowcount > 0
+        return True
 
 
 class UiEditorDraftConflictError(RuntimeError):
@@ -4036,6 +3911,7 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_ui_editor_images_draft ON ui_editor_images(draft_id, created_at)"
             )
             self.validate_foreign_keys(connection)
+            initialize_client_request_logging(connection)
             connection.commit()
 
     def create_task(self, task: dict[str, Any]) -> None:
@@ -4109,7 +3985,10 @@ class Database:
             connection.execute(f"UPDATE tasks SET {assignments} WHERE task_id = ?", values)
             connection.commit()
 
-    def update_task_if_status(self, task_id: str, allowed_statuses: set[str], **fields: Any) -> bool:
+    def update_task_if_status(
+        self, task_id: str, allowed_statuses: set[str], *,
+        expected_followup_request_id: Optional[str] = None, **fields: Any,
+    ) -> bool:
         if not fields or not allowed_statuses:
             return False
         fields["updated_at"] = utc_now_iso()
@@ -4117,9 +3996,13 @@ class Database:
         status_values = [status.strip().lower() for status in allowed_statuses if status.strip()]
         placeholders = ", ".join("?" for _ in status_values)
         values = list(fields.values()) + [task_id] + status_values
+        ownership_condition = ""
+        if expected_followup_request_id is not None:
+            ownership_condition = " AND CASE WHEN json_valid(codex_result_json) THEN json_extract(codex_result_json, '$.followup_request_id') END = ?"
+            values.append(expected_followup_request_id)
         with self.connect() as connection:
             cursor = connection.execute(
-                f"UPDATE tasks SET {assignments} WHERE task_id = ? AND lower(status) IN ({placeholders})",
+                f"UPDATE tasks SET {assignments} WHERE task_id = ? AND lower(status) IN ({placeholders}){ownership_condition}",
                 values,
             )
             connection.commit()
@@ -4331,7 +4214,7 @@ class Database:
                     values.append(limit)
                 rows = connection.execute(
                     f"""
-                    SELECT event_id, task_id, actor, event_type, message_text, payload_json, created_at
+                    SELECT rowid AS event_sequence, event_id, task_id, actor, event_type, message_text, payload_json, created_at
                     FROM task_events
                     WHERE task_id = ? AND rowid > ?
                     ORDER BY rowid ASC
@@ -4342,7 +4225,7 @@ class Database:
             elif limit is not None and limit > 0:
                 rows = connection.execute(
                     """
-                    SELECT event_id, task_id, actor, event_type, message_text, payload_json, created_at
+                    SELECT event_rowid AS event_sequence, event_id, task_id, actor, event_type, message_text, payload_json, created_at
                     FROM (
                         SELECT rowid AS event_rowid, event_id, task_id, actor, event_type,
                                message_text, payload_json, created_at
@@ -4358,7 +4241,7 @@ class Database:
             else:
                 rows = connection.execute(
                     """
-                    SELECT event_id, task_id, actor, event_type, message_text, payload_json, created_at
+                    SELECT rowid AS event_sequence, event_id, task_id, actor, event_type, message_text, payload_json, created_at
                     FROM task_events
                     WHERE task_id = ?
                     ORDER BY rowid ASC
@@ -4413,12 +4296,12 @@ class Database:
                     task_id,
                     1 if bool(config.get("enabled")) else 0,
                     str(config.get("provider") or "openai"),
-                    str(config.get("model") or "gpt-5.4-mini"),
+                    str(config.get("model") or DEFAULT_APP_RUNTIME_MODEL),
                     config.get("api_key"),
                     config.get("base_url"),
                     config.get("system_prompt"),
                     int(config.get("daily_request_limit") or 100),
-                    int(config.get("daily_token_limit") or 50000),
+                    int(50000 if config.get("daily_token_limit") is None else config["daily_token_limit"]),
                     int(config.get("max_output_tokens") or 0),
                     float(config.get("temperature") or 0.4),
                     created_at,
@@ -4644,6 +4527,14 @@ class Database:
     def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
         with self.connect() as connection:
             row = connection.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_task_access_identity(self, task_id: str) -> Optional[dict[str, Any]]:
+        # Preparation polling does not need the potentially large prompt/log/result columns.
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT task_id, device_id, phone_number FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
             return dict(row) if row else None
 
     @staticmethod
@@ -5242,7 +5133,7 @@ def render_task_agents_md(task_id: str) -> str:
 - 런타임 서버 주소는 하드코딩하지 말고 `BuildConfig.VIBE_SERVER_BASE_URL`을 사용한다.
 - 서버 런타임 AI는 `VibeLlmClient`, 공유 데이터는 `VibeDataClient`, 오류 보고는 `VibeCrashReporter`를 우선 재사용한다.
 - `prompt.md`의 `외부 연동 및 필수 조건`에 서버 최종 빌드에서 주입되는 설정 이름이 있으면 실제 값은 읽거나 출력하려 하지 말고 Gradle 환경변수 또는 manifest placeholder로만 연결한다.
-- `OPENWEATHER_API_KEY`와 `DATA_GO_KR_SERVICE_KEY`는 BaseProject에 같은 이름의 `BuildConfig` 필드가 준비되어 있으므로 앱 코드에서 해당 필드를 사용한다.
+- 사전조건에 명시된 설정 전달 계약을 따른다. BuildConfig 필드가 제공되는 연결은 해당 필드를 사용하고, 외부 데이터가 필요하다는 이유만으로 특정 API나 제공자를 선택하지 않는다.
 - 외부 API 키, OAuth 비밀 값, 비밀번호, 토큰을 소스 코드, 리소스, 로그, `task_result.json`에 하드코딩하지 않는다.
 - 작업 엔진 환경에 외부 자격증명이 보이지 않는 것은 정상이다. 사전 검사에서 연결됨으로 확인된 항목은 키가 없다고 실패 처리하지 말고 서버 최종 빌드 주입 계약을 따른다.
 - `VibeLlmClient` 호출 실패는 `VibeLlmRequestException.userMessage` 또는 예외의 사용자용 message를 화면에 표시한다. HTTP 응답 본문, endpoint, API 키, 내부 경로는 사용자에게 노출하지 않는다.
@@ -5252,6 +5143,11 @@ def render_task_agents_md(task_id: str) -> str:
 - 전체 lint 보고서를 출력하거나 복사하지 말고 터미널에 표시된 관련 오류만 확인한다.
 - 별도 `compileDebugKotlin`, `assembleDebug`, `test`, `assembleRelease`를 연달아 실행하지 않는다. 새 동작에 꼭 필요한 단위 테스트를 추가한 경우만 해당 테스트를 실행한다.
 - 최종 signed release APK 빌드는 서버가 수행하므로 `assembleRelease`를 직접 실행하지 않는다.
+- 서버가 앱 시작·화면 복원을 실제 Android 리소스로 검사한다. Application/Activity 초기화,
+  XML inflate와 부모의 LayoutParams 생성, 첫 layout과 화면 복원에서 예외가 나지 않게 한다.
+  뷰를 부모로 사용하기 전에 그 부모의 필수 구성(예: 목록의 LayoutManager)을 먼저 설정한다.
+  네트워크 불가·권한 미허용·기존 데이터가 있는 상태에서도 앱 시작이 중단되지 않게 한다.
+  `app/src/test/java/kr/ac/kangwon/hai/generated/verification/`와 STARTUP VERIFICATION Gradle 블록은 서버 소유다. 수정·삭제하거나 검사를 건너뛰지 않는다.
 - `task_result.json`의 `apk_path`는 `project/app/build/outputs/apk/release/app-release.apk`로 기록한다.
 - 사용자가 요청한 핵심 기능을 더 쉬운 대체 구현으로 바꾸지 않는다.
 - Android API, 사용 가능한 내장 센서 선택, 필터링·중립 보정·민감도, 게임 로직, 저장 구조, 레이아웃과 일반적인 권한 요청 흐름은 명세에 맞춰 직접 결정하고 구현한다. 이런 구현 선택을 사용자 준비사항이나 추가 승인으로 돌리지 않는다.
@@ -5260,8 +5156,9 @@ def render_task_agents_md(task_id: str) -> str:
 - `2차 고도화 요구`는 1차가 안정적으로 성립한 뒤에 반영한다. 시간이 부족하거나 충돌하면 1차를 우선하고, 못 넣은 2차 요구는 `known_limitations`에 남긴다.
 - 예를 들어 카메라 요구를 수동 텍스트 입력으로, OCR 요구를 붙여넣기 전용 흐름으로, AI/외부정보 조회를 하드코딩 샘플 데이터로, 저장 기능을 메모리 리스트만으로 대체하면 안 된다.
 - 핵심 기능이 실제로 동작하지 않으면 성공으로 보고하지 않는다.
-- 실제 런타임 호출이 필요한 기능은 localhost나 `127.0.0.1` 같은 단말 내부 주소를 쓰지 말고 `prompt.md`에 적힌 서버 endpoint를 사용한다.
+- VibeFactory 런타임을 호출할 때는 `prompt.md`의 서버 endpoint를 사용하고 localhost나 `127.0.0.1` 같은 단말 내부 주소로 대체하지 않는다. 공개 웹 자료는 검증한 실제 출처 URL로 접근한다.
 - 런타임 AI 호출이 필요한 앱은 `runtime_package_name`과 실제 요청 package name이 일치해야 한다.
+- 실제 AI 기능이 필요한 앱에서만 런타임 AI를 사용하고 `app_llm_enabled=true`로 보고한다. 단순 데이터 조회나 사용 가능한 런타임이 있다는 이유로 AI 기능을 추가하지 않는다.
 - 사용자가 저장을 원했다면 앱 재실행 후에도 유지되는 저장 방식을 사용한다.
 - 여러 사용자나 여러 기기가 같은 데이터를 봐야 하는 공유형 앱은 `prompt.md`의 서버 데이터 API를 사용한다.
 - 단일 사용자 로컬 저장만 필요한 앱은 서버 데이터 API를 쓰지 말고 기기 내부 저장을 우선한다.
@@ -5271,6 +5168,8 @@ def render_task_agents_md(task_id: str) -> str:
 - 사용자 데이터에 따라 계속 늘어나는 목록은 `LinearLayout`에 항목을 누적하지 말고 `RecyclerView`와 adapter로 구현한다.
 - `ConstraintLayout`의 양쪽 constraint와 `0dp` match constraint를 사용해 긴 제목과 버튼이 화면 밖으로 넘치지 않게 한다.
 - 빌드 전에 작은 화면 기준으로 레이아웃을 점검하고, overflow 가능성이 있으면 성공으로 보고하지 않는다.
+{XML_UI_PREVIEW_POLICY}
+
 - 생성하거나 수정한 모든 XML UI는 아래 UI catalog 계약을 함께 갱신한다.
 {ui_catalog_rules}
 - 구현이 어려워 일부 요구사항을 못 지켰다면 숨기지 말고 실패 처리하거나 `known_limitations`에 명시한다.
@@ -5278,6 +5177,10 @@ def render_task_agents_md(task_id: str) -> str:
 - 빌드 실패 시에도 반드시 `.codex_result/task_result.json`을 valid JSON으로 작성한다.
 - stdout 텍스트를 최종 결과로 쓰지 말고, `task_result.json`을 최종 계약으로 사용한다.
 - workspace 밖의 파일을 수정하지 않는다.
+
+{PUBLIC_DATA_ACCESS_POLICY}
+- 공개 HTML/텍스트 응답은 `VibeHttpClient.getText`로 읽고 적합한 파서로 처리할 수 있다. 기존 `request`는 JSON 객체 응답용이다.
+- 네트워크와 HTML 파싱은 메인 스레드에서 실행하지 않는다.
 
 `task_result.json` 성공 계약:
 ```json
@@ -5290,9 +5193,9 @@ def render_task_agents_md(task_id: str) -> str:
   "implemented_requirements": ["실제로 동작하는 핵심 요구사항 1", "실제로 동작하는 핵심 요구사항 2"],
   "verification_notes": ["직접 확인한 동작이나 점검 내용"],
   "known_limitations": [],
-  "app_llm_enabled": true,
-  "app_llm_model": "gpt-5.4-mini",
-  "app_llm_system_prompt": "이 앱 사용자에게 ...",
+  "app_llm_enabled": false,
+  "app_llm_model": "",
+  "app_llm_system_prompt": "",
   "message": "APK build completed",
   "build_log_path": "logs/build.log"
 }}
@@ -5471,7 +5374,7 @@ def render_prompt_md(task: dict[str, Any], settings: Settings) -> str:
 - data_available: {data_meta['data_available']}
 - data_endpoint_base: {data_meta['data_endpoint_base']}
 - data_package_name: {data_meta['package_name']}
-- 공유형 앱, 여러 기기에서 같은 데이터를 봐야 하는 앱, 원장/학부모/수강생처럼 역할별 화면이 같은 데이터를 공유하는 앱은 이 서버 데이터 API를 사용한다.
+- 여러 사용자나 기기가 같은 레코드를 공유하는 기능은 이 서버 데이터 API를 사용한다. 외부 공개 자료를 각 기기가 읽는 것만으로 공유 DB가 필요한 것은 아니다.
 - 단일 사용자 로컬 저장만 필요한 앱이면 서버 데이터 API를 쓰지 말고 기기 내부 영구 저장을 우선한다.
 - 서버 데이터 API에는 인증/권한 기능이 없으므로 민감정보, 의료정보, 결제정보, 주민번호 같은 고위험 개인정보는 저장하지 않는다.
 - 컬렉션별 endpoint는 `data_endpoint_base + "/{{collection}}"` 형식이다.
@@ -5483,7 +5386,12 @@ def render_prompt_md(task: dict[str, Any], settings: Settings) -> str:
 - BaseProject의 `VibeDataClient.kt`를 우선 사용한다.
 - `VibeDataClient`와 `VibeLlmClient`는 `BuildConfig.VIBE_SERVER_BASE_URL`을 기본 서버 주소로 사용하므로 URL 문자열을 소스에 다시 하드코딩하지 않는다.
 
+{XML_UI_PREVIEW_POLICY}
+
 ## 작업 규칙
+
+{PUBLIC_DATA_ACCESS_POLICY}
+- 공개 HTML/텍스트는 `VibeHttpClient.getText`로 가져올 수 있다. 출처의 응답·인코딩에 맞는 HTTP 클라이언트와 파서를 선택한다. JSON 객체용 `request`에 HTML을 전달하지 않는다.
 
 - `AGENTS.md` 지침을 반드시 따른다.
 - `project` 폴더 안의 Kotlin/XML 네이티브 Android 앱만 수정한다.
@@ -5495,14 +5403,14 @@ def render_prompt_md(task: dict[str, Any], settings: Settings) -> str:
 - 위의 `빌드 성공 조건`은 실제로 동작하는 사용자 기능 기준이다. 핵심 조건을 빠뜨린 채 UI만 그럴듯하게 만들면 성공이 아니다.
 - 카메라, OCR, 외부 정보 조회, AI 분석, 영구 저장처럼 사용자가 명시한 기능은 실제 흐름으로 구현한다.
 - 카메라 요구를 수동 텍스트 입력으로, OCR 요구를 붙여넣기 전용 입력으로, 외부 정보 조회를 하드코딩 목록으로, 저장 기능을 메모리 상태만으로 대체하지 않는다.
-- 사용자가 사진 분석, 조언, 분류, 요약, 상담처럼 실제 AI 추론이 필요한 기능을 요청했다면, 예시 문구나 규칙 기반 하드코딩으로 끝내지 말고 서버 런타임 AI endpoint를 호출하는 실제 동작을 구현한다.
+- 요청한 동작에 실제 AI 추론이 필요할 때 서버 런타임 AI를 연결한다. 기능의 이름만으로 AI/API 사용을 결정하지 않는다. 사용자가 요청한 AI 동작을 예시 문구나 고정 규칙으로 대체하지 않는다.
 - 런타임 AI 호출 시 `package_name`은 runtime_package_name 값을 사용한다.
 - helper client를 사용하지 않고 런타임 endpoint를 직접 조립해야 할 때만 `runtime_endpoint`를 기준으로 하며, `127.0.0.1`, `localhost`, 에뮬레이터 내부 루프백 주소를 하드코딩하지 않는다.
 - 서버 런타임 AI를 쓰는 기능은 네트워크 실패/한도 초과 시 사용자에게 자연스러운 오류 메시지를 보여준다.
 - `VibeLlmClient`가 던지는 `VibeLlmRequestException`은 API 키 미설정, 사용량 한도, 네트워크 오류를 이미 사용자 문구로 정리하므로 `userMessage`를 그대로 표시하고 상태 코드나 원시 응답을 덧붙이지 않는다.
 - 런타임 AI를 쓰는 앱이라면 `task_result.json` 성공 결과에 `app_llm_enabled`, `app_llm_model`, `app_llm_system_prompt`를 함께 넣는다.
 - `app_llm_system_prompt`는 이 앱 목적에 맞는 앱 전용 프롬프트여야 하며, 모든 앱에 공통으로 쓰는 고정 문구를 그대로 복사하지 않는다.
-- 예를 들어 방 정리 조언 앱이라면 사진 속 공간 상태를 관찰하고, 우선순위와 실행 순서를 조언하는 방향이 드러나야 한다.
+- 앱 전용 AI 지침에는 사용자가 요청한 입력, 판단 목적, 결과 형식과 실제 제약을 반영한다.
 - 화면 레이아웃은 작은 Android 화면, 화면 회전, 키보드 표시 상태에서도 잘리거나 겹치지 않게 구현한다. 긴 콘텐츠는 `NestedScrollView` 또는 `RecyclerView`를 사용하고, 긴 자식은 양쪽 constraint와 `0dp` match constraint를 사용한다.
 - 현재 사용자 기기 정보가 제공되면, UI 크기·Android 버전·센서/웨어러블 가능성 같은 구현 판단에 실제로 반영한다.
 
@@ -5592,7 +5500,12 @@ def app_llm_config_with_environment_key(
     task_api_key: str = "",
 ) -> dict[str, Any]:
     effective = dict(config)
-    if not str(effective.get("api_key") or "").strip():
+    effective.setdefault("reasoning_effort", settings.app_runtime_reasoning_effort)
+    if str(effective.get("provider") or "openai").lower() == "openai":
+        # Historical Task keys remain in their records but are never selected.
+        effective["api_key"] = settings.app_runtime_api_key
+        effective.setdefault("enabled", False)
+    elif not str(effective.get("api_key") or "").strip():
         effective["api_key"] = task_api_key.strip() or settings.app_runtime_api_key
     if str(effective.get("api_key") or "").strip():
         effective["enabled"] = True
@@ -5776,6 +5689,7 @@ def log_agent_output_event(
     parsed_result: dict[str, Any],
     usage: dict[str, Optional[int]],
     raw_response: Optional[dict[str, Any]] = None,
+    status: str = "recorded",
 ) -> None:
     db.log_event(
         task_id,
@@ -5802,7 +5716,7 @@ def log_agent_output_event(
             cached_output_tokens=usage.get("cached_output_tokens"),
             reasoning_output_tokens=usage.get("reasoning_output_tokens"),
             total_tokens=usage.get("total_tokens"),
-            status="recorded",
+            status=status,
             raw_output_text=raw_output_text,
             payload={
                 "parsed_result": parsed_result,
@@ -5917,6 +5831,7 @@ def run_codex_existing_task_followup_decision(
     device_info: Optional[dict[str, Any]] = None,
     reference_image_name: Optional[str] = None,
     reference_attachments: Optional[list[dict[str, str]]] = None,
+    runner: Optional["CodexTaskRunner"] = None,
 ) -> Optional[dict[str, Any]]:
     workspace_value = normalize_whitespace(str(task.get("workspace_path") or ""))
     project_value = normalize_whitespace(str(task.get("project_path") or ""))
@@ -5970,8 +5885,10 @@ def run_codex_existing_task_followup_decision(
 
 The existing app source code is already available in the `project` directory inside this workspace.
 Read the actual code and project files as needed before deciding.
+Focus source inspection on the requested changes and their dependencies. Prefer targeted searches and relevant file sections over repeatedly reading every common runtime file. Implementation and build verification happen after this decision.
 When `reference_attachments` contains workspace paths, inspect every referenced image, PDF, or text file as part of the latest request.
 If `latest_user_prompt` is empty and reference attachments exist, treat the attachments themselves as the complete latest user message.
+Free-form visual marks can describe location, appearance, interaction or sequence. Do not automatically interpret every arrow as moving a UI element. Use the latest text to resolve the intended meaning. If the image alone is materially ambiguous, ask one short behavior question rather than committing to an unsupported interpretation. Explicit XML tool actions retain their declared meaning.
 
 User-facing language must be Korean.
 The user is a non-technical end user. User-visible text must explain behavior in plain words.
@@ -5999,7 +5916,8 @@ Do not use a template such as "이번 수정은 {{사용자 원문}}을 반영�
 Do not include paths, code identifiers, commands, or developer terminology in `change_summary`.
 For `build` or `ask_confirmation`, inspect the resulting app's external requirements from its code and the agreed change. Return the complete current snapshot, retaining still-used integrations and removing only dependencies of removed features.
 {PREBUILD_REQUIREMENTS_POLICY}
-Use the same stable ids as the initial spec flow when applicable: openai, google_maps_platform, firebase, supabase, google_oauth, weather, public_data_portal, email_delivery, sms_delivery, payments, kakao_platform, naver_platform, youtube_data.
+Give each requirement a stable id and identify the actual selected provider in provider_id. Installed adapters (not app-category defaults):
+{integration_catalog_prompt()}
 Never include an actual API key, password, token, or OAuth secret in your output. The server may separately recognize a participant key message and replace it with a registration marker before this context reaches you.
 If `previous_conversation_state.awaiting_confirmation` is true and the latest user message answers that pending question, merge the pending request and latest answer into `effective_user_prompt`.
 For `ask_confirmation`, include 1-5 short Korean `questions`.
@@ -6014,12 +5932,15 @@ Result JSON schema:
   "prebuild_requirements": [
     {{
       "id": "string",
+      "provider_id": "exact provider id, or empty for local/public acquisition or existing runtime implementation",
+      "access_method": "undecided | local | public_http | public_web | authenticated_api | existing_runtime",
+      "source_urls": ["string"],
       "title": "string",
       "type": "api_key | server_api_key | android_api_key | oauth | external_account | provider_account | payment_account | server_credential | cloud_project | backend | data_source | special_permission | hardware | background_execution | policy",
       "reason": "string",
       "blocking": true,
       "resolution": "implementation | clarification | external_setup | advisory",
-      "capability": "none | local_app | shared_records | public_http",
+      "capability": "none | local_app | shared_records | public_http | public_web",
       "implementation_plan": "string",
       "question": "string",
       "execution_location": "string",
@@ -6058,35 +5979,54 @@ Context:
 
     exit_code: Optional[int] = None
     timed_out = False
+    cancelled = False
     decision_started_at = time.monotonic()
+    followup_request_id = load_task_state_payload(task).get("followup_request_id")
+
+    def analysis_cancelled() -> bool:
+        current = db.get_task(str(task["task_id"])) or {}
+        return is_cancelled_task_status(str(current.get("status") or "")) or bool(
+            followup_request_id and load_task_state_payload(current).get("followup_request_id") != followup_request_id
+        )
+
+    def notify_slow_analysis() -> None:
+        message = "기존 화면과 첨부 자료를 확인하는 데 시간이 조금 더 걸리고 있어요. 검토를 계속하고 있어요."
+        if db.update_task_if_status(str(task["task_id"]), {"reviewing"},
+                                   expected_followup_request_id=followup_request_id, message=message):
+            db.log_event(str(task["task_id"]), actor="assistant", event_type="assistant_message",
+                         message_text=message, payload={"status": "Reviewing", "interaction_type": "status_only"})
+
     try:
-        with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-            completed = subprocess.run(
-                args,
-                cwd=workspace_path,
-                env=env,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                timeout=settings.codex_followup_decision_timeout_seconds,
-                check=False,
-            )
-            exit_code = completed.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    except OSError:
+        completed = run_followup_process(
+            args, cwd=workspace_path, env=env, stdout_path=stdout_path, stderr_path=stderr_path,
+            timeout_seconds=settings.codex_followup_decision_timeout_seconds,
+            is_cancelled=analysis_cancelled,
+            register=(lambda process: runner.register_process(process, task_id=str(task["task_id"]))) if runner else (lambda process: None),
+            unregister=runner.unregister_process if runner else (lambda process: None),
+            on_slow=notify_slow_analysis,
+        )
+        exit_code, timed_out, cancelled = completed.exit_code, completed.timed_out, completed.cancelled
+    except OSError as exc:
+        db.log_event(str(task["task_id"]), actor="system", event_type="codex_followup_decision_failed",
+                     message_text="기존 앱 검토 프로세스를 시작하지 못했습니다.",
+                     payload={"error_class": type(exc).__name__, "elapsed_seconds": round(time.monotonic() - decision_started_at, 3)})
         return None
 
-    if not result_path.exists():
+    if cancelled or timed_out or exit_code != 0 or not result_path.exists():
         stdout_text = read_text_if_exists(stdout_path, limit=None)
         stderr_text = read_text_if_exists(stderr_path, limit=None)
         db.log_event(
             str(task.get("task_id") or ""),
             actor="system",
             event_type="codex_followup_decision_failed",
-            message_text="기존 앱 follow-up 판단 결과 파일이 생성되지 않았습니다.",
+            message_text=("기존 앱 검토가 취소되었습니다." if cancelled else
+                          "기존 앱 검토 시간이 초과되었습니다." if timed_out else
+                          "기존 앱 검토가 정상적으로 완료되지 않았습니다."),
             payload={
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "cancelled": cancelled,
+                "result_file_exists": result_path.exists(),
                 "elapsed_seconds": round(time.monotonic() - decision_started_at, 3),
                 "stdout": stdout_text,
                 "stderr": stderr_text,
@@ -6456,11 +6396,11 @@ def status_display_text(status: str, message: Optional[str] = None) -> str:
 
 
 def is_cancellable_task_status(status: str) -> bool:
-    return status.strip().lower() in {"pending decision", "queued", "running"}
+    return status.strip().lower() in {"pending decision", "reviewing", "queued", "running"}
 
 
 def is_generate_blocked_task_status(status: str) -> bool:
-    return status.strip().lower() in {"queued", "running"}
+    return status.strip().lower() in {"reviewing", "queued", "running"}
 
 
 def is_cancelled_task_status(status: str) -> bool:
@@ -6650,8 +6590,14 @@ def merged_task_integration_environment(
     *,
     base_environment: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
-    environment = dict(os.environ if base_environment is None else base_environment)
+    base = os.environ if base_environment is None else base_environment
+    environment = dict(base)
     environment.update(db.task_integration_environment(task_id))
+    # Task-specific keys for other providers still apply. OpenAI is exclusively
+    # owned by the server and must not be shadowed by a historical Task key.
+    environment.pop("APP_RUNTIME_OPENAI_API_KEY", None)
+    if server_openai_api_key(base):
+        environment["APP_RUNTIME_OPENAI_API_KEY"] = server_openai_api_key(base)
     return environment
 
 
@@ -6940,6 +6886,7 @@ def make_decision_state(task: dict[str, Any], decision: IntentDecision, user_pro
             "prepared_prompt": prepared_prompt,
             "final_generation_prompt": previous_conversation_state.get("final_generation_prompt") or "",
             "latest_assistant_questions": decision.questions,
+            "analysis_failed": decision.status.lower() in {"failed", "error"},
             "latest_primary_user_flow": latest_primary_user_flow,
             "latest_secondary_requirements": latest_secondary_requirements,
             "latest_secondary_scope_confirmed": decision.secondary_scope_confirmed or bool(previous_conversation_state.get("latest_secondary_scope_confirmed")),
@@ -7004,6 +6951,8 @@ def preserve_existing_task_status_for_answer(
     existing_workspace_ready: bool,
 ) -> tuple[IntentDecision, str]:
     if decision.mode != "answer_question" or not existing_workspace_ready:
+        return decision, decision.message
+    if decision.status.lower() in {"failed", "error"}:
         return decision, decision.message
 
     previous_status = normalize_whitespace(str(task.get("status") or ""))
@@ -7292,6 +7241,7 @@ def task_event_to_timeline_event(row: dict[str, Any]) -> Optional[dict[str, Any]
         return None
     event = {
         "event_id": event_id,
+        "event_sequence": row.get("event_sequence"),
         "created_at": created_at,
         "kind": kind,
         "title": title,
@@ -7307,22 +7257,26 @@ def task_event_to_timeline_event(row: dict[str, Any]) -> Optional[dict[str, Any]
         value = sanitize_user_visible_text(str(payload.get(key) or ""))
         if value:
             event[key] = value
+    if event_type == "user_message" and payload.get("request_action") == "submit_initial_prompt":
+        submitted_prompt = sanitize_user_visible_text(str(payload.get("final_generation_prompt") or ""))
+        if submitted_prompt:
+            event["submitted_prompt"] = submitted_prompt
     if payload.get("apk_size_bytes") is not None:
         event["apk_size_bytes"] = str(payload.get("apk_size_bytes"))
     return event
 
 
-def build_task_timeline_events(
+def build_task_timeline_page(
     db: Database,
     task_id: str,
     *,
     limit: int = 120,
     after_event_id: Optional[str] = None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str]:
     source_limit = limit * 3 if limit > 0 else None
     rows = db.list_events(task_id, limit=source_limit, after_event_id=after_event_id)
     if not rows:
-        return []
+        return [], after_event_id or ""
     attachments_by_event_id: dict[str, list[dict[str, Any]]] = {}
     for attachment in db.list_task_attachments(task_id):
         event_id = str(attachment.get("event_id") or "").strip()
@@ -7339,7 +7293,9 @@ def build_task_timeline_events(
         )
 
     timeline: list[dict[str, Any]] = []
+    cursor = after_event_id or ""
     for row in rows:
+        cursor = str(row.get("event_id") or cursor)
         event = task_event_to_timeline_event(row)
         if event:
             event_id = str(row.get("event_id") or "").strip()
@@ -7347,7 +7303,21 @@ def build_task_timeline_events(
             if event_attachments:
                 event["attachments"] = event_attachments
             timeline.append(event)
-    return timeline[-limit:] if limit > 0 else timeline
+            if after_event_id and limit > 0 and len(timeline) >= limit:
+                break
+    # Initial requests show the recent window. Delta requests consume its first
+    # page, and never acknowledge records that were not read into this response.
+    return (timeline[-limit:] if limit > 0 else timeline), cursor
+
+
+def build_task_timeline_events(
+    db: Database,
+    task_id: str,
+    *,
+    limit: int = 120,
+    after_event_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    return build_task_timeline_page(db, task_id, limit=limit, after_event_id=after_event_id)[0]
 
 
 def derive_current_build_stage(task: dict[str, Any], timeline_events: list[dict[str, Any]]) -> tuple[str, str]:
@@ -7500,7 +7470,12 @@ def invoke_app_runtime_model(config: dict[str, Any], request: AppLlmRuntimeReque
         content_items.append({"type": "input_image", "image_url": image_data})
 
     payload = {
-        "model": str(config.get("model") or "gpt-5.4-mini"),
+        "model": str(config.get("model") or DEFAULT_APP_RUNTIME_MODEL),
+        **responses_model_parameters(
+            str(config.get("model") or DEFAULT_APP_RUNTIME_MODEL),
+            reasoning_effort=str(config.get("reasoning_effort") or "low"),
+            temperature=float(config["temperature"]) if config.get("temperature") is not None else 0.4,
+        ),
         "instructions": build_app_runtime_instructions(config, request),
         "input": [
             {
@@ -7508,7 +7483,6 @@ def invoke_app_runtime_model(config: dict[str, Any], request: AppLlmRuntimeReque
                 "content": content_items,
             }
         ],
-        "temperature": float(config.get("temperature") or 0.4),
     }
     # Keep per-call output uncapped. The daily token quota remains enforced after
     # the response, but adding max_output_tokens can truncate structured JSON.
@@ -7548,7 +7522,9 @@ class CodexTaskRunner:
         self.active_processes: dict[int, subprocess.Popen] = {}
         self.active_task_processes: dict[str, subprocess.Popen] = {}
         self.process_lock = threading.Lock()
+        self.generation_request_locks: dict[str, threading.Lock] = {}
         self.sideload_build_lock = threading.Lock()
+        self.verified_build_artifacts: dict[str, tuple[str, int, int]] = {}
 
     def start(self) -> None:
         if self.threads:
@@ -7576,6 +7552,10 @@ class CodexTaskRunner:
             self.active_processes[id(process)] = process
             if task_id:
                 self.active_task_processes[task_id] = process
+
+    def generation_request_lock(self, task_id: str) -> threading.Lock:
+        with self.process_lock:
+            return self.generation_request_locks.setdefault(task_id, threading.Lock())
 
     def unregister_process(self, process: subprocess.Popen) -> None:
         with self.process_lock:
@@ -7641,7 +7621,7 @@ class CodexTaskRunner:
         task_state = load_task_state_payload(task)
         did_cancel = self.db.update_task_if_status(
             task_id,
-            {"pending decision", "queued", "running"},
+            {"pending decision", "reviewing", "queued", "running"},
             status="Cancelled",
             message="앱 생성을 중단했어요.",
         )
@@ -7957,16 +7937,24 @@ class CodexTaskRunner:
                 f"소요 시간: {elapsed_seconds:.1f}초"
             ),
         )
-        identity_changed = self.enforce_task_project_identity(task_id)
+        # All normalization belongs inside the recovery boundary, including
+        # malformed/missing manifests and source files.
+        identity_changed = False
         result_status = ""
+        result_stage = ""
         if result_exists:
             try:
-                result_status = normalize_whitespace(
-                    str(json.loads(result_path.read_text(encoding="utf-8")).get("status") or "")
-                ).lower()
+                generated_result = json.loads(result_path.read_text(encoding="utf-8"))
+                result_status = normalize_whitespace(str(generated_result.get("status") or "")).lower()
+                result_stage = normalize_whitespace(str(generated_result.get("error_stage") or "")).lower()
             except (json.JSONDecodeError, OSError, AttributeError):
                 result_status = ""
         should_build = result_status == "success" or (
+            result_status == "failed" and not timed_out and engine_issue is None
+            and result_stage in {"identity", "ui_catalog", "lint", "build", "artifact"}
+        ) or (
+            result_exists and not result_status and not timed_out and engine_issue is None
+        ) or (
             not result_exists
             and should_attempt_server_side_build(
                 result_exists=False,
@@ -8180,6 +8168,11 @@ class CodexTaskRunner:
         catalog_report = ensure_project_ui_catalog(project_path)
         version_changed = ensure_project_revision_version(project_path)
         project_changed = runtime_changed or bool(catalog_report.get("repaired")) or version_changed
+        verified = self.verified_build_artifacts.pop(task_id, None)
+        if not project_changed and verified is not None and current_apk_path.is_file() and has_valid_startup_stamp(project_path, current_apk_path):
+            stat = current_apk_path.stat()
+            if verified == (str(current_apk_path.resolve()), stat.st_mtime_ns, stat.st_size):
+                return current_apk_path
         task = self.db.get_task(task_id) or {}
         integration_env = client_build_environment_for_requirements(
             current_task_prebuild_requirements(task),
@@ -8200,7 +8193,7 @@ class CodexTaskRunner:
                 current_apk_path,
             )
         )
-        if existing_optimized_apk is not None and not project_changed:
+        if existing_optimized_apk is not None and not project_changed and has_valid_startup_stamp(project_path, existing_optimized_apk):
             try:
                 validate_built_apk_install_contract(
                     project_path,
@@ -8234,14 +8227,22 @@ class CodexTaskRunner:
             body=status_message,
             detail="Android release APK를 생성하고 서명합니다.",
         )
-        release_step = native_android_project_builder.build_steps(project_path)[-1]
-        exit_code, timed_out, elapsed_seconds = self.run_logged_command(
-            list(release_step.command),
-            cwd=project_path,
-            env=env,
-            log_path=build_log_path,
-            task_id=task_id,
-        )
+        elapsed_seconds = 0.0
+        startup_hash = ""
+        for step in native_android_project_builder.build_steps(project_path):
+            if step.key == "startup":
+                startup_hash = startup_source_fingerprint(project_path)
+                startup_started_ns = time.time_ns()
+            exit_code, timed_out, duration = self.run_logged_command(
+                list(step.command), cwd=project_path, env=env,
+                log_path=build_log_path, task_id=task_id,
+                timeout_seconds=600 if step.key == "startup" else None,
+            )
+            elapsed_seconds += duration
+            if timed_out or exit_code != 0 or self.is_task_cancelled(task_id):
+                break
+            if step.key == "startup":
+                validate_startup_test_report(project_path, not_before_ns=startup_started_ns)
         if self.is_task_cancelled(task_id):
             raise RuntimeError("앱 생성이 중단되었습니다.")
 
@@ -8254,6 +8255,7 @@ class CodexTaskRunner:
                 current_task_package_name(task),
                 env=env,
             )
+            write_startup_stamp(project_path, optimized_apk, expected_source_hash=startup_hash)
             size_mb = optimized_apk.stat().st_size / (1024 * 1024)
             log_build_stage_event(
                 self.db,
@@ -8281,13 +8283,17 @@ class CodexTaskRunner:
         task: dict[str, Any],
         workspace_path: Path,
         project_path: Path,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> Path:
+        report_progress = on_progress or (lambda stage: None)
         expected_package_name = current_task_package_name(task)
         app_name = current_task_app_name(task)
         if not expected_package_name or not app_name:
             raise RuntimeError("Task 앱 식별 정보가 없습니다.")
 
+        report_progress("queued")
         with self.sideload_build_lock:
+            report_progress("checking")
             runtime_changed = bool(
                 restore_project_runtime_contracts(project_path, self.settings.base_project_path)
             )
@@ -8324,6 +8330,7 @@ class CodexTaskRunner:
                 existing_apk is not None
                 and not project_changed
                 and not revision_integration_env
+                and has_valid_startup_stamp(project_path, existing_apk)
             ):
                 try:
                     validate_built_apk_install_contract(
@@ -8349,12 +8356,18 @@ class CodexTaskRunner:
                 include_client_integrations=True,
                 task_id=str(task["task_id"]),
             )
+            startup_hash = ""
             for build_step in native_android_project_builder.build_steps(project_path):
+                report_progress(build_step.key)
+                if build_step.key == "startup":
+                    startup_hash = startup_source_fingerprint(project_path)
+                    startup_started_ns = time.time_ns()
                 exit_code, timed_out, _ = self.run_logged_command(
                     list(build_step.command),
                     cwd=project_path,
                     env=env,
                     log_path=build_log_path,
+                    timeout_seconds=600 if build_step.key == "startup" else None,
                 )
                 if timed_out:
                     raise RuntimeError("과거 버전 설치용 APK 준비 시간이 초과되었습니다.")
@@ -8362,6 +8375,8 @@ class CodexTaskRunner:
                     raise RuntimeError(
                         f"과거 버전 설치용 APK 빌드에 실패했습니다. exit code: {exit_code}"
                     )
+                if build_step.key == "startup":
+                    validate_startup_test_report(project_path, not_before_ns=startup_started_ns)
 
             prepared_apk = find_revision_apk(workspace_path, project_path, task)
             if prepared_apk is None:
@@ -8372,171 +8387,186 @@ class CodexTaskRunner:
                 expected_package_name,
                 env=env,
             )
+            write_startup_stamp(project_path, prepared_apk, expected_source_hash=startup_hash)
             return prepared_apk
 
-    def run_lint_with_recovery(
-        self,
-        *,
-        task_id: str,
-        workspace_path: Path,
-        project_path: Path,
-        command: list[str],
-        env: dict[str, str],
-        build_log_path: Path,
-        recovery: dict[str, Any],
-    ) -> tuple[int, bool, float]:
+    def recovery_followup(self, task_id: str, phase: str, message: str, **metadata: Any) -> None:
+        if self.is_task_cancelled(task_id) or self.stop_event.is_set():
+            return
+        if not self.db.update_task_if_status(task_id, {"running"}, message=message):
+            return
+        # An assistant event is visible in the chat, not only in the log dialog.
+        self.db.log_event(task_id, actor="assistant", event_type="build_recovery_followup",
+                          message_text=message, payload={"phase": phase, **metadata})
+        log_build_stage_event(self.db, task_id, stage="자동 복구",
+                              phase="succeeded" if phase == "recovered" else "failed" if phase == "stopped" else "started",
+                              body=message)
+
+    def attempt_server_side_build(
+        self, task_id: str, workspace_path: Path, result_path: Path,
+        codex_exit_code: Optional[int],
+    ) -> None:
         started = time.monotonic()
-        recovery.update(attempts=[], stop_reason="not_needed")
-
-        def run_check(timeout: Optional[float] = None) -> tuple[tuple[int, bool, float], str]:
-            offset = build_log_path.stat().st_size if build_log_path.exists() else 0
-            result = self.run_logged_command(
-                command, cwd=project_path, env=env, log_path=build_log_path,
-                task_id=task_id, timeout_seconds=timeout,
-            )
-            with build_log_path.open("rb") as log:
-                log.seek(offset)
-                text = log.read().decode("utf-8", errors="replace")
-            return result, text
-
-        result, diagnostic_text = run_check()
-        if result[0] == 0 or result[1] or self.is_task_cancelled(task_id):
-            return result
-        max_attempts = self.settings.lint_recovery_max_attempts
-        if not max_attempts or self.settings.mock_codex:
-            recovery["stop_reason"] = "disabled"
-            return result
-        deadline = time.monotonic() + self.settings.lint_recovery_timeout_seconds
+        task = self.db.get_task(task_id) or {}
+        project_path = Path(str(task.get("project_path") or workspace_path / "project"))
+        build_log_path = workspace_path / "logs/build.log"
+        build_log_path.parent.mkdir(parents=True, exist_ok=True)
+        original_result = result_path.read_bytes() if result_path.is_file() else None
+        original_prompt = read_text_if_exists(workspace_path / "prompt.md", limit=None)
+        controls = {path: path.read_bytes() for path in (workspace_path / "prompt.md", workspace_path / "AGENTS.md") if path.is_file()}
+        recovery: dict[str, Any] = {"attempts": [], "diagnoses": [], "restored_files": [], "stop_reason": "not_needed"}
+        max_attempts = self.settings.build_recovery_max_attempts
+        deadline: Optional[float] = None
         seen_errors: set[str] = set()
-        guard = LintValidationGuard.capture(project_path)
-        original_prompt_path = workspace_path / "prompt.md"
-        original_prompt = original_prompt_path.read_text(encoding="utf-8") if original_prompt_path.exists() else ""
-        # Keep agent repair output separate from the original generation/result contract.
-        result_path = workspace_path / ".codex_result/task_result.json"
-        original_result = result_path.read_bytes() if result_path.exists() else None
-        control_files = {
-            path: path.read_bytes()
-            for path in (original_prompt_path, workspace_path / "AGENTS.md") if path.exists()
-        }
-        controls_changed = False
-        recovery["stop_reason"] = "attempt_limit"
-        for attempt in range(1, max_attempts + 1):
+        result: dict[str, Any] = {}
+        while True:
             if self.is_task_cancelled(task_id) or self.stop_event.is_set():
                 recovery["stop_reason"] = "cancelled"
                 break
-            diagnostic = diagnose_lint_failure(diagnostic_text)
-            if diagnostic.category != "source":
+            if deadline is not None and time.monotonic() >= deadline:
+                recovery["stop_reason"] = "time_limit"
+                break
+            offset = build_log_path.stat().st_size if build_log_path.exists() else 0
+            context: dict[str, Any] = {"stage": "identity", "recovery": recovery}
+            if original_result is not None:
+                result_path.write_bytes(original_result)
+            try:
+                self._attempt_server_side_build_once(task_id, workspace_path, result_path, codex_exit_code,
+                                                     context=context, deadline=deadline)
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+            except (OSError, RuntimeError, ValueError, ET.ParseError) as exc:
+                result = {"status": "failed", "task_id": task_id, "error_stage": context["stage"],
+                          "message": f"{STAGE_NAMES.get(context['stage'], '앱 검증')} 단계를 완료하지 못했어요.",
+                          "diagnostics": str(exc), "build_log_path": "logs/build.log"}
+            if self.is_task_cancelled(task_id) or self.stop_event.is_set():
+                recovery["stop_reason"] = "cancelled"
+                break
+            if result.get("status") == "success":
+                for key in ("error_stage", "diagnostics", "timed_out"):
+                    result.pop(key, None)
+                verified_apk = context.get("verified_apk")
+                if verified_apk:
+                    path = Path(verified_apk)
+                    stat = path.stat()
+                    self.verified_build_artifacts[task_id] = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+                recovery["stop_reason"] = "recovered" if recovery["attempts"] or recovery["restored_files"] else "not_needed"
+                break
+            stage = str(result.get("error_stage") or context["stage"])
+            with build_log_path.open("a+b") as log:
+                log.seek(offset)
+                output = log.read().decode("utf-8", errors="replace")
+            detail = str(result["diagnostics"] if "diagnostics" in result else output)
+            env = self.build_task_env(workspace_path, include_signing=True, include_client_integrations=True, task_id=task_id)
+            for key, value in env.items():
+                if value and re.search(r"PASSWORD|SECRET|TOKEN|API_KEY|SERVICE_KEY", key):
+                    detail = detail.replace(value, "[REDACTED]")
+            result["diagnostics"] = detail
+            diagnostic = diagnose_build_failure(stage, detail, timed_out=bool(result.get("timed_out")))
+            recovery["diagnoses"].append({"stage": stage, "category": diagnostic.category,
+                                          "action": diagnostic.action, "detail": diagnostic.detail})
+            self.recovery_followup(task_id, "diagnosing", f"{STAGE_NAMES.get(stage, '앱 생성')} 중 문제가 발견되어 원인을 확인하고 있어요.", stage=stage)
+            if diagnostic.action == "stop":
                 recovery["stop_reason"] = diagnostic.category
+                break
+            if self.settings.mock_codex or not max_attempts:
+                recovery["stop_reason"] = "disabled"
                 break
             if diagnostic.fingerprint in seen_errors:
                 recovery["stop_reason"] = "unchanged_errors"
                 break
+            if len(recovery["attempts"]) >= max_attempts:
+                recovery["stop_reason"] = "attempt_limit"
+                break
             seen_errors.add(diagnostic.fingerprint)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                recovery["stop_reason"] = "time_limit"
-                break
-            message = f"앱 검증 중 발견한 오류를 자동으로 수정하고 있어요. ({attempt}/{max_attempts})"
-            if not self.db.update_task_if_status(task_id, {"running"}, message=message):
-                recovery["stop_reason"] = "cancelled"
-                break
-            log_task_status_event(self.db, self.db.get_task(task_id), event_type="build_stage_lint_repair")
-            log_build_stage_event(self.db, task_id, stage="Android lint 자동 복구", phase="started", body=message)
-            repair_dir = workspace_path / "logs/lint_recovery" / uuid.uuid4().hex
-            repair_dir.mkdir(parents=True)
-            stdout_path, stderr_path = repair_dir / "stdout.jsonl", repair_dir / "stderr.log"
-            errors = list(diagnostic.errors)
-            for key, value in env.items():
-                if value and re.search(r"PASSWORD|SECRET|TOKEN|API_KEY|SERVICE_KEY", key):
-                    errors = [error.replace(value, "[REDACTED]") for error in errors]
-            prompt = render_lint_repair_prompt(original_prompt, tuple(errors), attempt)
-            (repair_dir / "prompt.md").write_text(prompt, encoding="utf-8")
-            record: dict[str, Any] = {
-                "attempt": attempt, "stdout_path": str(stdout_path.relative_to(workspace_path)),
-                "stderr_path": str(stderr_path.relative_to(workspace_path)),
-            }
+            if deadline is None:
+                deadline = time.monotonic() + self.settings.build_recovery_timeout_seconds
+            attempt = len(recovery["attempts"]) + 1
+            record: dict[str, Any] = {"attempt": attempt, "stage": stage, "action": diagnostic.action}
             recovery["attempts"].append(record)
-            try:
-                repair_exit, repair_timeout = self.run_codex(
-                    self.db.get_task(task_id), workspace_path, stdout_path, stderr_path,
-                    prompt_override=prompt, timeout_seconds=remaining,
-                )
-                record.update(exit_code=repair_exit, timed_out=repair_timeout)
-            except (OSError, RuntimeError) as exc:
-                record.update(exit_code=None, timed_out=False, error=type(exc).__name__)
-                repair_exit, repair_timeout = None, False
-            finally:
-                if original_result is not None:
-                    result_path.write_bytes(original_result)
-                for path, content in control_files.items():
-                    if not path.is_file() or path.read_bytes() != content:
-                        controls_changed = True
-                        path.write_bytes(content)
-                # Persist complete repair input/output independently of abbreviated progress messages.
-                repair_usage = parse_codex_usage_from_jsonl(stdout_path)
-                record["usage"] = codex_usage_payload(repair_usage) if repair_usage else None
-                self.db.log_event(
-                    task_id, actor="system", event_type="lint_repair_output",
-                    message_text=f"검증 오류 자동 수정 {attempt}회 실행 결과를 기록했어요.",
-                    payload={**record, "prompt": prompt,
-                             "stdout": read_text_if_exists(stdout_path, limit=None),
-                             "stderr": read_text_if_exists(stderr_path, limit=None)},
-                )
-            if self.is_task_cancelled(task_id) or self.stop_event.is_set():
-                recovery["stop_reason"] = "cancelled"
-                break
-            if repair_timeout or time.monotonic() >= deadline:
-                recovery["stop_reason"] = "time_limit"
-                break
-            if repair_exit != 0:
-                recovery["stop_reason"] = "repair_engine_failed"
-                break
-            try:
-                guard.validate(project_path)
-                if controls_changed:
-                    raise ValueError("자동 복구 중 원래 요청 또는 작업 지침이 변경되었어요.")
-                native_android_project_builder.validate_project_structure(project_path)
-                self.enforce_task_project_identity(task_id)
-                restore_project_runtime_contracts(project_path, self.settings.base_project_path)
-                ensure_project_ui_catalog(project_path)
-                # Recheck after server normalization as well; build settings stay identical.
-                guard.validate(project_path)
-            except (OSError, RuntimeError, ValueError) as exc:
-                recovery["stop_reason"] = "validation_guard"
-                record["guard_error"] = str(exc)
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                recovery["stop_reason"] = "time_limit"
-                break
-            if not self.db.update_task_if_status(task_id, {"running"}, message=f"수정한 앱을 다시 검증하고 있어요. ({attempt}/{max_attempts})"):
-                recovery["stop_reason"] = "cancelled"
-                break
-            log_task_status_event(self.db, self.db.get_task(task_id), event_type="build_stage_lint_recheck")
-            result, diagnostic_text = run_check(remaining)
-            record["lint_exit_code"] = result[0]
-            if result[0] == 0:
-                recovery["stop_reason"] = "recovered"
-                break
-            if result[1]:
-                recovery["stop_reason"] = "time_limit"
-                break
+            if diagnostic.action == "retry":
+                self.recovery_followup(task_id, "repairing", f"일시적인 실행 오류나 설치 파일 문제를 확인했어요. 검증과 빌드를 다시 진행할게요. ({attempt}/{max_attempts})", attempt=attempt, stage=stage)
+            else:
+                self.recovery_followup(task_id, "repairing", f"{STAGE_NAMES.get(stage, '앱 생성')} 오류의 원인을 조사하고 자동으로 수정하고 있어요. ({attempt}/{max_attempts})", attempt=attempt, stage=stage)
+                guard = LintValidationGuard.capture(project_path)
+                repair_dir = workspace_path / "logs/build_recovery" / uuid.uuid4().hex
+                repair_dir.mkdir(parents=True)
+                stdout_path, stderr_path = repair_dir / "stdout.jsonl", repair_dir / "stderr.log"
+                report_path = repair_dir / "diagnosis.json"
+                prompt = render_build_repair_prompt(original_prompt, diagnostic, attempt, str(report_path.relative_to(workspace_path)))
+                (repair_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+                record.update(stdout_path=str(stdout_path.relative_to(workspace_path)), stderr_path=str(stderr_path.relative_to(workspace_path)))
+                controls_changed = False
+                try:
+                    repair_exit, repair_timeout = self.run_codex(self.db.get_task(task_id), workspace_path, stdout_path, stderr_path,
+                        prompt_override=prompt, timeout_seconds=max(0.001, deadline - time.monotonic()))
+                    record.update(exit_code=repair_exit, timed_out=repair_timeout)
+                except (OSError, RuntimeError) as exc:
+                    record["error"] = type(exc).__name__
+                    repair_exit, repair_timeout = None, False
+                finally:
+                    for path, content in controls.items():
+                        if not path.is_file() or path.read_bytes() != content:
+                            controls_changed = True
+                            path.write_bytes(content)
+                    # Keep complete input/output and token usage for this attempt.
+                    self.db.log_event(task_id, actor="system", event_type="build_repair_output",
+                        message_text=f"자동 복구 {attempt}회 진단·수정 결과를 기록했어요.",
+                        payload={**record, "prompt": prompt, "stdout": read_text_if_exists(stdout_path, limit=None),
+                                 "stderr": read_text_if_exists(stderr_path, limit=None)})
+                if self.is_task_cancelled(task_id) or self.stop_event.is_set():
+                    recovery["stop_reason"] = "cancelled"
+                    break
+                if repair_timeout or time.monotonic() >= deadline:
+                    recovery["stop_reason"] = "time_limit"
+                    break
+                if repair_exit != 0:
+                    recovery["stop_reason"] = "repair_engine_failed"
+                    break
+                try:
+                    guard.validate(project_path)
+                    if controls_changed:
+                        raise ValueError("자동 복구 중 원래 요청 또는 작업 지침이 변경되었어요.")
+                except (OSError, ValueError) as exc:
+                    recovery["stop_reason"] = "validation_guard"
+                    record["guard_error"] = str(exc)
+                    break
+                report: dict[str, Any] = {}
+                if report_path.is_file():
+                    try:
+                        report = json.loads(report_path.read_text(encoding="utf-8"))
+                        if not isinstance(report, dict):
+                            report = {}
+                    except (OSError, ValueError):
+                        pass
+                record["diagnosis"] = report
+                if report.get("outcome") in {"needs_environment", "not_repairable"}:
+                    recovery["stop_reason"] = "environment" if report["outcome"] == "needs_environment" else "not_repairable"
+                    break
+                if diagnostic.action == "diagnose" and report.get("outcome") != "repaired":
+                    recovery["stop_reason"] = "unknown"
+                    break
+            self.recovery_followup(task_id, "verifying", f"복구한 앱의 기본 설정부터 코드 검사, 설치 파일 생성까지 다시 확인하고 있어요. ({attempt}/{max_attempts})", attempt=attempt)
         recovery["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        self.db.log_event(task_id, actor="system", event_type="lint_recovery_finished",
-                          message_text="앱 검증 오류 자동 복구를 마쳤어요.", payload=recovery)
-        if recovery["attempts"]:
-            log_build_stage_event(self.db, task_id, stage="Android lint 자동 복구",
-                                  phase="succeeded" if result[0] == 0 else "failed",
-                                  body="검증 오류를 수정했어요." if result[0] == 0 else "검증 오류를 자동으로 해결하지 못했어요.",
-                                  detail=f"수정 시도: {len(recovery['attempts'])}회, 종료 이유: {recovery['stop_reason']}")
-        return result[0], result[1], time.monotonic() - started
+        result["build_recovery"] = recovery
+        # Keep the existing field readable for older research exports/consumers.
+        result["lint_recovery"] = recovery
+        if recovery["stop_reason"] == "recovered":
+            self.recovery_followup(task_id, "recovered", "오류를 자동으로 복구했고, 앱 코드와 설치 파일 검증을 모두 통과했어요.")
+        elif result.get("status") != "success" and recovery["stop_reason"] != "cancelled":
+            message = recovery_stop_message(recovery["stop_reason"], len(recovery["attempts"]))
+            self.recovery_followup(task_id, "stopped", message, reason=recovery["stop_reason"])
+            result["message"] = str(result.get("message") or "앱 검증을 완료하지 못했어요.") + " " + message
+        self.db.log_event(task_id, actor="system", event_type="build_recovery_finished",
+                          message_text="자동 복구와 재검증 결과를 기록했어요.", payload=recovery)
+        write_result_json(result_path, result)
 
-    def attempt_server_side_build(
+    def _attempt_server_side_build_once(
         self,
         task_id: str,
         workspace_path: Path,
         result_path: Path,
         codex_exit_code: Optional[int],
+        *, context: dict[str, Any], deadline: Optional[float] = None,
     ) -> None:
         prior_result: dict[str, Any] = {}
         if result_path.is_file():
@@ -8553,6 +8583,8 @@ class CodexTaskRunner:
             self.settings.base_project_path,
         )
         if restored_runtime_contracts:
+            context["recovery"]["restored_files"].extend(restored_runtime_contracts)
+            self.recovery_followup(task_id, "restored", "앱의 공통 설정에서 누락되거나 변경된 부분을 자동으로 복원했어요. 이어서 검증을 진행할게요.")
             self.db.log_event(
                 task_id,
                 actor="system",
@@ -8577,12 +8609,12 @@ class CodexTaskRunner:
             if identity_issues:
                 build_log_path = workspace_path / "logs" / "build.log"
                 build_log_path.parent.mkdir(parents=True, exist_ok=True)
-                build_log_path.write_text(
-                    "[server] Android project identity validation failed.\n"
-                    + "\n".join(identity_issues)
-                    + "\n",
-                    encoding="utf-8",
-                )
+                with build_log_path.open("a", encoding="utf-8") as log:
+                    log.write(
+                        "[server] Android project identity validation failed.\n"
+                        + "\n".join(identity_issues)
+                        + "\n"
+                    )
                 message = (
                     "앱 내부 구성 정보가 일치하지 않아 빌드를 시작하지 못했어요. "
                     "요청 내용은 보존되어 있으니 다시 시도해 주세요."
@@ -8601,12 +8633,14 @@ class CodexTaskRunner:
                         "status": "failed",
                         "task_id": task_id,
                         "error_stage": "identity",
+                        "diagnostics": "\n".join(identity_issues),
                         "message": message,
                         "build_log_path": "logs/build.log",
                     },
                 )
                 return
         ensure_project_revision_version(project_path)
+        context["stage"] = "ui_catalog"
         try:
             catalog_report = ensure_project_ui_catalog(project_path)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -8627,6 +8661,7 @@ class CodexTaskRunner:
                     "status": "failed",
                     "task_id": task_id,
                     "error_stage": "ui_catalog",
+                    "diagnostics": str(exc),
                     "message": message,
                     "build_log_path": "logs/build.log",
                 },
@@ -8646,6 +8681,7 @@ class CodexTaskRunner:
             },
         )
         build_log_path = workspace_path / "logs" / "build.log"
+        context["stage"] = "build"
         env = self.build_task_env(
             workspace_path,
             include_signing=True,
@@ -8661,18 +8697,16 @@ class CodexTaskRunner:
                     "status": "failed",
                     "task_id": task_id,
                     "error_stage": "build",
-                    "message": str(exc),
+                    "message": "앱 서명 설정을 확인해야 해요.",
+                    "diagnostics": "signing: " + str(exc),
                     "build_log_path": "logs/build.log",
                 },
             )
             return
         build_steps = native_android_project_builder.build_steps(project_path)
-        lint_recovery: dict[str, Any] = {}
 
-        build_log_path.write_text(
-            f"[server] 서버 최종 Android 검증을 시작합니다. worker_exit_code={codex_exit_code}\n",
-            encoding="utf-8",
-        )
+        with build_log_path.open("a", encoding="utf-8") as log:
+            log.write(f"[server] 서버 최종 Android 검증을 시작합니다. worker_exit_code={codex_exit_code}\n")
         log_build_stage_event(
             self.db,
             task_id,
@@ -8706,17 +8740,28 @@ class CodexTaskRunner:
                 body=status_message,
                 detail="명령을 실행하고 있어요.",
             )
-            if stage_key == "lint":
-                exit_code, timed_out, elapsed_seconds = self.run_lint_with_recovery(
-                    task_id=task_id, workspace_path=workspace_path, project_path=project_path,
-                    command=list(build_step.command), env=env, build_log_path=build_log_path,
-                    recovery=lint_recovery,
-                )
+            context["stage"] = stage_key
+            remaining = None if deadline is None else deadline - time.monotonic()
+            command = list(build_step.command)
+            if deadline is not None and "--rerun-tasks" not in command:
+                command.append("--rerun-tasks")
+            offset = build_log_path.stat().st_size
+            if stage_key == "startup":
+                context["startup_source_hash"] = startup_source_fingerprint(project_path)
+                startup_started_ns = time.time_ns()
+            if remaining is not None and remaining <= 0:
+                exit_code, timed_out, elapsed_seconds = 1, True, 0.0
             else:
-                exit_code, timed_out, elapsed_seconds = self.run_logged_command(
-                    list(build_step.command), cwd=project_path, env=env,
-                    log_path=build_log_path, task_id=task_id,
+                step_timeout = min(600, remaining) if stage_key == "startup" and remaining is not None else (
+                    600 if stage_key == "startup" else remaining
                 )
+                exit_code, timed_out, elapsed_seconds = self.run_logged_command(
+                    command, cwd=project_path, env=env, log_path=build_log_path,
+                    task_id=task_id, timeout_seconds=step_timeout,
+                )
+            with build_log_path.open("rb") as log:
+                log.seek(offset)
+                diagnostic_text = log.read().decode("utf-8", errors="replace")
             if self.is_task_cancelled(task_id):
                 return
             if timed_out:
@@ -8734,16 +8779,21 @@ class CodexTaskRunner:
                         "status": "failed",
                         "task_id": task_id,
                         "error_stage": stage_key,
+                        "diagnostics": diagnostic_text,
+                        "timed_out": timed_out,
                         "message": f"{stage_label} 단계가 시간 제한을 초과했어요.",
                         "build_log_path": "logs/build.log",
-                        "lint_recovery": lint_recovery,
                     },
                 )
                 return
             if exit_code != 0:
+                if stage_key == "startup":
+                    startup_errors = startup_test_failure_detail(project_path)
+                    if startup_errors:
+                        diagnostic_text += "\n" + startup_errors
+                        with build_log_path.open("a", encoding="utf-8") as log:
+                            log.write("\n[server] Startup test diagnostics:\n" + startup_errors + "\n")
                 failure_message = f"{stage_label} 단계에 실패했어요."
-                if stage_key == "lint" and lint_recovery.get("attempts"):
-                    failure_message += f" 자동 수정 {len(lint_recovery['attempts'])}회 후에도 검증을 통과하지 못했어요."
                 log_build_stage_event(
                     self.db,
                     task_id,
@@ -8758,12 +8808,23 @@ class CodexTaskRunner:
                         "status": "failed",
                         "task_id": task_id,
                         "error_stage": stage_key,
+                        "diagnostics": diagnostic_text,
+                        "timed_out": timed_out,
                         "message": failure_message,
                         "build_log_path": "logs/build.log",
-                        "lint_recovery": lint_recovery,
                     },
                 )
                 return
+            if stage_key == "startup":
+                try:
+                    context["startup_verification"] = validate_startup_test_report(project_path, not_before_ns=startup_started_ns)
+                except (OSError, RuntimeError, ET.ParseError) as exc:
+                    write_result_json(result_path, {
+                        "status": "failed", "task_id": task_id, "error_stage": "startup",
+                        "diagnostics": str(exc), "message": "앱 시작·화면 복원 검사를 통과하지 못했어요.",
+                        "build_log_path": "logs/build.log",
+                    })
+                    return
             log_build_stage_event(
                 self.db,
                 task_id,
@@ -8773,6 +8834,7 @@ class CodexTaskRunner:
                 detail=f"소요 시간: {elapsed_seconds:.1f}초",
             )
 
+        context["stage"] = "artifact"
         if project_looks_like_placeholder_app(project_path):
             write_result_json(
                 result_path,
@@ -8780,9 +8842,9 @@ class CodexTaskRunner:
                     "status": "failed",
                     "task_id": task_id,
                     "error_stage": "codex",
+                    "diagnostics": "Requested app implementation is missing; only template UI remains.",
                     "message": "Codex가 앱 내용을 만들지 못해 기본 템플릿 화면만 남았습니다.",
                     "build_log_path": "logs/build.log",
-                    "lint_recovery": lint_recovery,
                 },
             )
             return
@@ -8794,10 +8856,10 @@ class CodexTaskRunner:
                 {
                     "status": "failed",
                     "task_id": task_id,
-                    "error_stage": "build",
-                    "message": "서명된 Android APK 산출물을 확인할 수 없습니다.",
+                    "error_stage": "artifact",
+                    "diagnostics": "Android APK artifact is missing or empty",
+                    "message": "Android APK 산출물을 확인할 수 없습니다.",
                     "build_log_path": "logs/build.log",
-                    "lint_recovery": lint_recovery,
                 },
             )
             return
@@ -8814,14 +8876,16 @@ class CodexTaskRunner:
                 {
                     "status": "failed",
                     "task_id": task_id,
-                    "error_stage": "build",
-                    "message": f"APK 설치 계약 검증에 실패했습니다: {exc}",
+                    "error_stage": "artifact",
+                    "diagnostics": str(exc),
+                    "message": "설치 파일의 식별 정보 또는 서명을 확인하지 못했어요.",
                     "build_log_path": "logs/build.log",
-                    "lint_recovery": lint_recovery,
                 },
             )
             return
 
+        context["startup_verification"] = write_startup_stamp(project_path, built_apk, expected_source_hash=context["startup_source_hash"])
+        context["verified_apk"] = str(built_apk)
         apk_relative = Path("project") / native_android_project_builder.expected_apk_relative
         write_result_json(
             result_path,
@@ -8834,7 +8898,7 @@ class CodexTaskRunner:
                 "apk_path": apk_relative.as_posix(),
                 "message": "APK build completed",
                 "build_log_path": "logs/build.log",
-                "lint_recovery": lint_recovery,
+                "startup_verification": context.get("startup_verification"),
             },
         )
 
@@ -9060,10 +9124,11 @@ class CodexTaskRunner:
         usage = parse_codex_usage_from_jsonl(workspace_path / "logs" / "codex_stdout.log")
         if result_path.is_file():
             try:
-                recovery = json.loads(result_path.read_text(encoding="utf-8")).get("lint_recovery") or {}
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                recovery = payload.get("build_recovery") or payload.get("lint_recovery") or {}
                 for record in recovery.get("attempts", []):
                     repair_log = (workspace_path / str(record.get("stdout_path") or "")).resolve()
-                    if not ensure_within_root(repair_log, workspace_path / "logs/lint_recovery"):
+                    if not any(ensure_within_root(repair_log, workspace_path / "logs" / name) for name in ("build_recovery", "lint_recovery")):
                         continue
                     repair_usage = parse_codex_usage_from_jsonl(repair_log)
                     if repair_usage:
@@ -9437,16 +9502,15 @@ def serialize_task_for_status(
         log_lines = tail_lines(str(task.get("log") or ""), 1)
     success = task["status"] == "Success"
     status_text = status_display_text(task["status"], task.get("message"))
-    timeline_events = (
-        build_task_timeline_events(
+    timeline_events, timeline_cursor = (
+        build_task_timeline_page(
             db,
             str(task["task_id"]),
             after_event_id=timeline_after_event_id,
         )
         if include_timeline
-        else []
+        else ([], timeline_after_event_id or "")
     )
-    timeline_cursor = db.latest_event_id(str(task["task_id"]))
     current_build_stage, current_build_stage_detail = derive_current_build_stage(task, timeline_events)
     raw_log_sections: list[dict[str, str]] = []
     workspace_value = (task.get("workspace_path") or "").strip()
@@ -9934,7 +9998,9 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     install_uvicorn_access_log_query_filter()
     app = FastAPI(title="Native Android APK Builder Server", lifespan=lifespan)
+    app.state.apk_preparation = ApkPreparationProgress()
     app.add_middleware(JsonResponseCompressionMiddleware)
+    register_client_request_logging_routes(app)
     dashboard_module_name = (
         f"{__package__}.admin_dashboard"
         if __package__
@@ -10028,6 +10094,48 @@ def create_app() -> FastAPI:
 
     @app.post("/generate")
     def generate(request: GenerateRequest) -> dict[str, Any]:
+        task_id = (request.task_id or "").strip()
+        if not task_id:
+            return generate_request(request)
+        lock = app.state.runner.generation_request_lock(task_id)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="task already in progress")
+        review_started = False
+        review_request_id = uuid.uuid4().hex
+
+        def mark_review_started() -> None:
+            nonlocal review_started
+            review_started = True
+
+        try:
+            return generate_request(request, review_request_id=review_request_id, on_review_started=mark_review_started)
+        finally:
+            try:
+                # An unexpected exception must not leave a conversation polling
+                # forever. Completed/cancelled requests retain their final state.
+                db: Database = app.state.db
+                task = db.get_task(task_id)
+                if review_started and task and str(task.get("status") or "").lower() == "reviewing":
+                    failure = replace(build_intent_decision(
+                        mode="answer_question", task_id=task_id, existing_task=True,
+                        existing_workspace_ready=bool(task.get("project_path")),
+                        user_prompt=request.prompt, effective_user_prompt=request.prompt,
+                        assistant_message="요청 검토 중 문제가 생겨 수정을 시작하지 못했어요. 입력한 요청은 저장되어 있어요. 다시 보내 주세요.",
+                        reason="요청 검토가 정상적으로 완료되지 않았습니다.",
+                    ), status="Failed")
+                    if db.update_task_if_status(
+                        task_id, {"reviewing"}, expected_followup_request_id=review_request_id,
+                        status="Failed", message=failure.message,
+                        codex_result_json=json.dumps(make_decision_state(task, failure, request.prompt), ensure_ascii=False),
+                    ):
+                        log_task_status_event(db, db.get_task(task_id) or task)
+            finally:
+                lock.release()
+
+    def generate_request(
+        request: GenerateRequest, *, review_request_id: str = "",
+        on_review_started: Callable[[], None] = lambda: None,
+    ) -> dict[str, Any]:
         settings: Settings = app.state.settings
         db: Database = app.state.db
         runner: CodexTaskRunner = app.state.runner
@@ -10237,13 +10345,27 @@ def create_app() -> FastAPI:
                     raise HTTPException(status_code=400, detail=f"attachment save failed: {exc}") from exc
                 if saved_requested_attachments:
                     requested_reference_attachments = saved_requested_attachments
-            db.update_task(
+            reviewing_state = load_task_state_payload(task)
+            reviewing_state["followup_request_id"] = review_request_id
+            reviewing_flags = {
+                "status": "Reviewing", "interaction_type": "status_only", "render_mode": "status_only",
+                "requires_user_input": False, "requires_confirmation": False,
+                "pending_decision_reason": "", "awaiting_confirmation": False,
+                "awaiting_prompt_review": False,
+            }
+            reviewing_state.update(reviewing_flags)
+            reviewing_state["conversation_state"] = {**previous_conversation_state, **reviewing_flags}
+            if not db.update_task_if_status(
                 followup_task_id,
-                status="Pending Decision",
+                {str(task.get("status") or "").lower()},
+                status="Reviewing",
                 message="요청을 검토하고 있어요.",
                 device_id=request.device_id,
                 phone_number=request.phone_number,
-            )
+                codex_result_json=json.dumps(reviewing_state, ensure_ascii=False),
+            ):
+                return serialize_task_for_status(db, db.get_task(followup_task_id) or task, settings.status_log_line_limit)
+            on_review_started()
             pending_decision_task = db.get_task(followup_task_id)
             if pending_decision_task:
                 task = pending_decision_task
@@ -10261,6 +10383,16 @@ def create_app() -> FastAPI:
                 effective_first_reference.get("base64") or previous_conversation_state.get("reference_image_base64")
             )
             existing_workspace_ready = bool(task.get("workspace_path") and task.get("project_path"))
+            if not existing_workspace_ready and not effective_reference_image_base64 and effective_first_reference.get("workspace_path"):
+                # Before the first build, a retry must send the saved image itself
+                # to the analysis service, which cannot read our workspace path.
+                try:
+                    image_path = resolve_workspace_path(
+                        task_workspace_root_for(settings, task), str(effective_first_reference["workspace_path"]),
+                    )
+                    effective_reference_image_base64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).warning("Saved specification image unavailable for task %s", followup_task_id)
             codex_followup_enabled = (
                 settings.codex_existing_task_followup_enabled
                 and not settings.mock_codex
@@ -10284,8 +10416,11 @@ def create_app() -> FastAPI:
                         existing_task=True,
                         previous_conversation_state=previous_conversation_state,
                         device_info=request_device_info,
+                        reference_image_name=effective_reference_image_name,
+                        reference_image_base64=effective_reference_image_base64,
                         reference_attachments=effective_reference_attachments,
                         prebuild_review_only=True,
+                        on_failure=lambda diagnostic: record_spec_analysis_failure(db, followup_task_id, diagnostic),
                     )
                     if reviewed:
                         meta = reviewed.get("__agent_meta") or {}
@@ -10301,8 +10436,10 @@ def create_app() -> FastAPI:
                     if not reviewed or reviewed.get("mode") not in {"build", "ask_confirmation"} or not isinstance(reviewed.get("prebuild_requirements"), list):
                         previous_conversation_state = {**previous_conversation_state, "final_prompt_requirements_pending": True}
                         decision = replace(
-                            decision, mode="ask_confirmation", status="Pending Decision", tool="ask_confirmation",
+                            decision, mode="ask_confirmation", status="Failed", tool="ask_confirmation",
                             message="수정한 요청의 연동 조건을 확인하지 못했어요. 잠시 후 프롬프트를 다시 전송해 주세요.",
+                            summary="입력한 프롬프트와 첨부파일은 저장되어 있고, 앱 생성은 시작되지 않았어요.",
+                            questions=[],
                             confirmation_action="submit_initial_prompt", confirmation_payload=request.prompt,
                             prebuild_requirements_analyzed=False,
                         )
@@ -10383,11 +10520,12 @@ def create_app() -> FastAPI:
                     device_info=request_device_info or previous_conversation_state.get("device_info"),
                     reference_image_name=effective_reference_image_name,
                     reference_attachments=effective_reference_attachments,
+                    runner=runner,
                 )
 
                 codex_followup_mode = normalize_whitespace(str((codex_followup_payload or {}).get("mode") or ""))
                 if not codex_followup_payload:
-                    decision = build_intent_decision(
+                    decision = replace(build_intent_decision(
                         mode="answer_question",
                         task_id=followup_task_id,
                         existing_task=True,
@@ -10395,9 +10533,9 @@ def create_app() -> FastAPI:
                         user_prompt=request.prompt,
                         effective_user_prompt=request.prompt,
                         reason="기존 앱 workspace를 확인하는 Codex follow-up 단계가 완료되지 않았습니다.",
-                        assistant_message="기존 앱을 확인하는 작업을 완료하지 못했어요. 잠시 후 다시 시도하거나 연구원에게 문의해 주세요.",
+                        assistant_message="기존 화면과 첨부 자료 검토를 완료하지 못해 수정을 시작하지 못했어요. 입력한 설명과 이미지는 저장되어 있어요. 같은 요청을 다시 보내 주세요.",
                         request_scope="existing_app_modification",
-                    )
+                    ), status="Failed")
                 elif codex_followup_mode == "answer_question":
                     assistant_reply = nonblank_text_or_fallback(
                         str((codex_followup_payload or {}).get("assistant_reply") or ""),
@@ -10503,15 +10641,9 @@ def create_app() -> FastAPI:
             if existing_workspace_ready and decision.mode == "build" and not decision.prebuild_requirements_analyzed:
                 # UI-only and legacy follow-ups have no complete semantic
                 # snapshot. Retain existing build injection/runtime contracts.
-                detected = resolve_prebuild_requirements(
-                    decision.effective_user_prompt,
-                    environment=task_integration_environment,
-                    package_name=decision.package_name,
-                )
-                decision = replace(decision, prebuild_requirements=list({
-                    str(item.get("id") or ""): dict(item)
-                    for item in (stored_prebuild_requirements or []) + detected
-                }.values())[:8])
+                decision = replace(decision, prebuild_requirements=[
+                    dict(item) for item in (stored_prebuild_requirements or [])
+                ][:8])
             prebuild_prerequisite_reviewed = (
                 is_prebuild_requirements_review or is_participant_credential_submission
             )
@@ -10561,6 +10693,10 @@ def create_app() -> FastAPI:
                         for question in decision.questions
                     ] or [credential_format_error],
                 )
+            current_review = db.get_task(followup_task_id) or task
+            if (is_cancelled_task_status(str(current_review.get("status") or ""))
+                    or load_task_state_payload(current_review).get("followup_request_id") != review_request_id):
+                return serialize_task_for_status(db, current_review, settings.status_log_line_limit)
             if decision.used_previous_pending_prompt:
                 db.log_event(
                     followup_task_id,
@@ -10578,12 +10714,14 @@ def create_app() -> FastAPI:
                 if cancelled_task and is_cancelled_task_status(str(cancelled_task.get("status") or "")):
                     return serialize_task_for_status(db, cancelled_task, settings.status_log_line_limit)
                 persisted_decision, persisted_message = preserve_existing_task_status_for_answer(
-                    task,
+                    previous_task_for_context,
                     decision,
                     existing_workspace_ready=existing_workspace_ready,
                 )
-                db.update_task(
+                updated = db.update_task_if_status(
                     followup_task_id,
+                    {"reviewing", "pending decision"},
+                    expected_followup_request_id=review_request_id,
                     status=persisted_decision.status,
                     message=persisted_message,
                     device_id=request.device_id,
@@ -10605,6 +10743,8 @@ def create_app() -> FastAPI:
                         ensure_ascii=False,
                     ),
                 )
+                if not updated:
+                    return serialize_task_for_status(db, db.get_task(followup_task_id) or task, settings.status_log_line_limit)
                 task_after_update = db.get_task(followup_task_id)
                 if task_after_update:
                     log_task_status_event(db, task_after_update)
@@ -10771,8 +10911,10 @@ def create_app() -> FastAPI:
                         "ui_editor_generated_revision": revision_label,
                     }
                 )
-            db.update_task(
+            updated = db.update_task_if_status(
                 followup_task_id,
+                {"reviewing", "pending decision"},
+                expected_followup_request_id=review_request_id,
                 status="Queued",
                 message=decision.message,
                 device_id=request.device_id,
@@ -10792,6 +10934,12 @@ def create_app() -> FastAPI:
                 reasoning_output_tokens=None,
                 total_tokens=None,
             )
+            if not updated:
+                for draft in selected_ui_editor_drafts:
+                    db.transition_ui_editor_draft(
+                        str(draft.get("draft_id") or ""), expected_status="submitting", status="cancelled",
+                    )
+                return serialize_task_for_status(db, db.get_task(followup_task_id) or task, settings.status_log_line_limit)
             queued_task = db.get_task(followup_task_id)
             if queued_task:
                 log_task_status_event(db, queued_task)
@@ -11267,7 +11415,7 @@ def create_app() -> FastAPI:
                 source="task_config_endpoint",
             ),
         )
-        return get_app_llm_config(task_id, device_id=device_id, phone_number=phone_number)
+        return get_app_llm_config_endpoint(task_id, device_id=device_id, phone_number=phone_number)
 
     @app.post("/apps/{task_id}/llm/respond")
     def app_llm_respond(task_id: str, request: AppLlmRuntimeRequest) -> dict[str, Any]:
@@ -13027,6 +13175,20 @@ def create_app() -> FastAPI:
             filename=str(attachment.get("original_name") or attachment_path.name),
         )
 
+    @app.get("/tasks/{task_id}/apk-download-status", response_model=ApkDownloadStatusResponse)
+    def apk_download_status(
+        task_id: str,
+        request_id: uuid.UUID = Query(...),
+        device_id: Optional[str] = Query(default=None),
+        phone_number: Optional[str] = Query(default=None),
+        user_id: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        task = app.state.db.get_task_access_identity(task_id)
+        if (not task or not ((device_id or "").strip() or (phone_number or "").strip())
+                or not is_task_access_allowed(task, device_id=device_id, phone_number=phone_number)):
+            raise HTTPException(status_code=404, detail="task not found")
+        return app.state.apk_preparation.snapshot(task_id, str(request_id))
+
     @app.get("/download/{task_id}")
     def download_apk(
         task_id: str,
@@ -13034,6 +13196,7 @@ def create_app() -> FastAPI:
         phone_number: Optional[str] = Query(default=None),
         user_id: Optional[str] = Query(default=None),
         artifact_path: Optional[str] = Query(default=None),
+        download_request_id: Optional[uuid.UUID] = Query(default=None),
     ) -> FileResponse:
         db: Database = app.state.db
         runner: CodexTaskRunner = app.state.runner
@@ -13042,50 +13205,52 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="task not found")
         if not is_task_access_allowed(task, device_id=device_id, phone_number=phone_number):
             raise HTTPException(status_code=404, detail="task not found")
-        if not task.get("workspace_path"):
-            raise HTTPException(status_code=404, detail="apk not available")
+        request_id = str(download_request_id or uuid.uuid4())
+        tracker: ApkPreparationProgress = app.state.apk_preparation
+        lease = tracker.begin(task_id, request_id)
+        logger = logging.getLogger("uvicorn.error")
+        logger.info("APK download received task_id=%s request_id=%s", task_id, request_id)
+        db.log_event(task_id, actor="system", event_type="apk_download_received",
+                     message_text=APK_PREPARATION_MESSAGES["received"], payload={"request_id": request_id})
 
-        workspace_path = Path(task["workspace_path"])
-        apk_path_value = normalize_whitespace(str(artifact_path or task.get("apk_path") or ""))
-        if not apk_path_value:
-            raise HTTPException(status_code=404, detail="apk not available")
-        apk_path = Path(apk_path_value)
-        if not apk_path.is_absolute():
-            apk_path = workspace_path / apk_path
-        apk_path = apk_path.resolve()
-        if not ensure_within_root(apk_path, workspace_path):
-            raise HTTPException(status_code=403, detail="invalid apk path")
-        if not apk_path.exists() or apk_path.suffix.lower() != ".apk":
-            raise HTTPException(status_code=404, detail="apk not found")
+        def feedback(stage: str) -> None:
+            if tracker.advance(lease, stage):
+                logger.info("APK preparation task_id=%s request_id=%s stage=%s", task_id, request_id, stage)
+                db.log_event(task_id, actor="system", event_type="apk_preparation_progress",
+                             message_text=APK_PREPARATION_MESSAGES[stage],
+                             payload={"request_id": request_id, "stage": stage})
 
-        project_path = project_path_for_apk_artifact(
-            task,
-            db.list_project_snapshots(task_id),
-            apk_path,
-        )
-        if project_path is not None:
-            try:
-                apk_path = runner.prepare_saved_revision_apk(
-                    task,
-                    workspace_path.resolve(),
-                    project_path,
-                )
-            except Exception as exc:
-                db.log_event(
-                    task_id,
-                    actor="system",
-                    event_type="apk_install_contract_failed",
-                    message_text="설치 가능한 APK 준비에 실패했습니다.",
-                    payload={
-                        "artifact_path": artifact_path or "",
-                        "project_path": str(project_path),
-                        "error": str(exc),
-                    },
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail="installable apk preparation failed",
-                ) from exc
+        try:
+            feedback("checking")
+            if not task.get("workspace_path"):
+                raise HTTPException(status_code=404, detail="apk not available")
+            workspace_path = Path(task["workspace_path"])
+            apk_path_value = normalize_whitespace(str(artifact_path or task.get("apk_path") or ""))
+            if not apk_path_value:
+                raise HTTPException(status_code=404, detail="apk not available")
+            apk_path = Path(apk_path_value)
+            if not apk_path.is_absolute():
+                apk_path = workspace_path / apk_path
+            apk_path = apk_path.resolve()
+            if not ensure_within_root(apk_path, workspace_path):
+                raise HTTPException(status_code=403, detail="invalid apk path")
+            if not apk_path.exists() or apk_path.suffix.lower() != ".apk":
+                raise HTTPException(status_code=404, detail="apk not found")
+            project_path = project_path_for_apk_artifact(task, db.list_project_snapshots(task_id), apk_path)
+            if project_path is not None:
+                try:
+                    apk_path = runner.prepare_saved_revision_apk(
+                        task, workspace_path.resolve(), project_path, on_progress=feedback)
+                except Exception as exc:
+                    db.log_event(task_id, actor="system", event_type="apk_install_contract_failed",
+                                 message_text="설치 가능한 APK 준비에 실패했습니다.",
+                                 payload={"artifact_path": artifact_path or "", "project_path": str(project_path),
+                                          "error": str(exc)})
+                    raise HTTPException(status_code=409, detail="installable apk preparation failed") from exc
+            feedback("ready")
+        except Exception:
+            feedback("failed")
+            raise
 
         db.log_event(
             task_id,

@@ -1,5 +1,22 @@
 # Host App Integration Notes
 
+## 기존 앱 검토 상태와 통신 제한
+
+- 기존 앱의 질문·수정 검토 중에는 `Reviewing`과 입력 대기 플래그 `false`를 반환한다.
+  실제 추가 질문을 기다리는 `Pending Decision`과 구분한다. `Reviewing`도 취소할 수 있다.
+- 서버 검토 시간 제한은 기본 180초이며, 호스트의 `/generate` 전용 클라이언트는
+  읽기 240초·전체 300초를 기다린다. 상태 조회·취소는 별도 dispatcher를 사용한다.
+- 시간 초과·실행 오류는 `Failed`로 끝나고 `/status`의 `retry_allowed=true`를 반환한다.
+  취소는 `Cancelled`를 유지한다. 이전 APK와 요청 기록은 보존하고 실패한 검토 결과로 빌드하지 않는다.
+- 같은 Task에 대한 동시 요청은 `409`로 거절한다. 검토 식별자가 다른 이전 응답은
+  현재 상태를 변경하거나 빌드를 시작할 수 없다. 실패 안내는 기술 용어 대신 재요청 방법을 설명한다.
+
+생성·수정 빌드의 `앱 시작·화면 복원 검사`도 서버 진행 상태와 자동 복구 안내로 표시한다.
+컴파일·서명만 성공한 경우 APK 완료로 처리하지 않는다. Android 14 이상에서 생성 앱의 종료
+보고는 `BroadcastOptions.setShareIdentityEnabled(true)`로 전송해 기존 호스트의 발신 패키지
+확인을 통과시킨다. 발신자 검증 정책은 유지한다.
+[Android 발신자 정보 공유 계약](https://developer.android.com/reference/android/app/BroadcastOptions#setShareIdentityEnabled(boolean)).
+
 이 문서는 현재 Native Android 서비스의 서버-호스트 계약을 요약한다. 구현을
 변경할 때는 저장소 상대경로의 다음 파일과 계약 테스트를 함께 검토한다.
 
@@ -21,6 +38,18 @@
 - 조회·다운로드·수정·취소·분기·UI 편집 API는 모두 Task 소유권을 확인한다.
 - `task_id`, `package_name`, revision, APK 경로와 타임라인 이벤트는 서버가
   canonical source이며 호스트의 로컬 캐시는 화면 복구와 낙관적 표시 용도다.
+- 타임라인의 선택적 `event_sequence`는 DB의 저장 순서를 나타낸다. 같은 초에 기록된
+  요청·응답도 이 순서를 유지하며 UUID의 사전순이나 응답 수신 순서로 정렬하지 않는다.
+  `timeline_cursor`는 해당 응답에서 읽은 마지막 원본 이벤트까지 가리킨다. 읽기 이후
+  추가된 이벤트나 다음 페이지는 다음 조회에서 전달한다.
+- 호스트는 서버 이벤트 ID·시각·순서를 채팅 캐시에 보존한다. 로컬 사용자 버블의 전송 시각과
+  편집된 최종 프롬프트·첨부는 유지하면서 서버 기록으로 정렬 메타데이터를 갱신한다.
+  앱을 다시 열었을 때 첫 상태 조회는 최근 타임라인을 받아 기존 캐시를 대조하고, 이후에
+  증분 조회를 사용한다. 과거 완료 APK에서 유추한 cursor로 대조 단계를 건너뛰지 않는다.
+  원본 이벤트를 먼저 반영한 뒤 상태 기반 보충 버블을 만든다.
+- 최초 프롬프트 전송 이벤트의 선택적 `submitted_prompt`는 사용자가 실제로 전송한 최종 문구다.
+  빌드 결과로 임시 conversation state가 교체되어도 이 기록을 통해 전체보기 문구를 복원한다.
+  같은 내용을 다시 전송한 별도 서버 이벤트는 본문이 같다는 이유로 합치지 않는다.
 
 ## 주요 엔드포인트
 
@@ -29,10 +58,26 @@
 - 취소·분기·리비전: `/tasks/{task_id}/cancel`, `/tasks/{task_id}/revisions/{revision_label}/branch`,
   `/tasks/{task_id}/revisions`
 - APK: `/download/{task_id}`
+- 다운로드 준비 상태: `/tasks/{task_id}/apk-download-status`. 호스트는 다운로드 시도마다
+  새 UUID를 만들어 `/download`의 `download_request_id`와 상태 조회의 `request_id`에 동일하게 보낸다.
+  응답 헤더를 기다리는 동안 별도 일반 API 클라이언트로 2초마다 상태를 확인한다. `task_id`와
+  `request_id`가 모두 일치하는 안내만 표시하고, 헤더 수신·실패·취소 시 조회를 종료한다.
+  파일 데이터 수신 전에는 요청/대기/설치 정보 확인/화면 확인/정상 실행 확인/파일 생성 단계와
+  경과 시간을 표시하며, 수신이 시작되면 기존 다운로드 퍼센트로 전환한다. 상태 API가 없는
+  이전 서버는 기본 준비 안내를 유지하며 APK 다운로드를 계속한다.
+  요청 수신은 검증·재빌드 전에 `apk_download_received`와 서버 콘솔에 기록하고, 준비 단계는
+  `apk_preparation_progress`에 추가한다. Task 성공 상태·APK 이력과 기존 Range 다운로드 계약은 유지한다.
+  준비 조회는 Task 소유권을 확인하며 진행 상태는 단일 서버 프로세스 메모리에서 관리한다.
+  서버 재시작 시 조회 상태는 `unknown`이 되며 호스트는 기존 대기 안내를 유지한다.
 - 런타임: `/tasks/{task_id}/runtime-error`, `/apps/{task_id}/llm/respond`,
   `/apps/{task_id}/data/{collection}`
 - XML UI 편집: `/tasks/{task_id}/ui/editor-context`와 revision 하위의
   layout·draft·image API
+- 실패 요청 기록: `POST /client/request-failures`. `device_id`와 `failures` 배열(최대 20건)을
+  받아 `accepted_request_ids`를 반환한다. 원래 생성·수정 요청을 재실행하지 않는다.
+  호스트는 요청 UUID별 로컬 파일을 유지하고 확인된 UUID만 제거한다. 서버는 기기 ID·UUID로
+  중복 업로드를 구분하고 기존 이력을 덮어쓰지 않는다.
+  [실패 요청 및 생성 앱 데이터 이력](../docs/REQUEST_FAILURE_AND_APP_DATA_HISTORY.md)에 필드와 저장 정책을 정리한다.
 
 ## 현재 UI 시각 수정 흐름
 

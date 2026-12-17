@@ -46,6 +46,17 @@ class HostHttpClientTest {
     }
 
     @Test
+    fun generationWaitsForServerAnalysisWithoutBlockingStatusOrCancelClients() {
+        val generation = createGenerationVibeHttpClient()
+        val normal = createVibeHttpClient()
+        assertEquals(240_000, generation.readTimeoutMillis)
+        assertEquals(300_000, generation.callTimeoutMillis)
+        assertNotSame(generation.dispatcher, normal.dispatcher)
+        assertSame(generation.connectionPool, normal.connectionPool)
+        assertEquals(120_000, normal.readTimeoutMillis)
+    }
+
+    @Test
     fun monitorAndDownloadKeepTheirExistingTimeouts() {
         val normal = createVibeHttpClient()
         assertEquals(15_000, normal.connectTimeoutMillis)

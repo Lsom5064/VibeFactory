@@ -17,7 +17,9 @@ internal data class TimelineEventSnapshot(
     val apkSizeBytes: Long?,
     val appName: String?,
     val packageName: String?,
-    val imagePreviews: List<ChatImagePreview>
+    val imagePreviews: List<ChatImagePreview>,
+    val eventSequence: Long? = null,
+    val submittedPrompt: String? = null
 )
 
 internal data class TimelineEventPage(

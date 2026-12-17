@@ -343,6 +343,7 @@ class FullLoggingAndImageStorageTests(unittest.TestCase):
                 "APP_DATA_DB_PATH": str(root / "app_data.db"),
                 "MOCK_CODEX": "1",
                 "INTENT_AGENT_ENABLED": "0",
+                "APP_RUNTIME_OPENAI_API_KEY": "runtime-server-test-key",
             }
             with patch.dict(os.environ, environment, clear=False):
                 app = create_app()
@@ -436,6 +437,7 @@ class FullLoggingAndImageStorageTests(unittest.TestCase):
                 "MOCK_CODEX": "1",
                 "INTENT_AGENT_ENABLED": "0",
                 "APP_RUNTIME_OPENAI_API_KEY": "",
+                "OPENAI_API_KEY": "",
             }
             with patch.dict(os.environ, environment, clear=False):
                 app = create_app()

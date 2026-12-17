@@ -108,6 +108,9 @@
     <string name="download_apk">APK 다운로드</string>
     <string name="artifact_download_action">다운로드</string>
     <string name="download_apk_in_progress">다운로드 중...</string>
+    <string name="download_apk_preparing_request">서버에 앱 파일을 요청하고 있어요. 준비가 끝나면 다운로드가 시작돼요.</string>
+    <string name="download_apk_waiting_short">진행 중</string>
+    <string name="download_apk_preparing_elapsed">%1$s (%2$d초 경과)</string>
     <string name="download_apk_progress">다운로드 중... %1$d%%</string>
     <string name="download_apk_progress_bytes">다운로드 중... %1$s</string>
     <string name="download_apk_retrying">연결이 끊겨 다운로드를 다시 시도하고 있어요. (%1$d/%2$d)</string>
@@ -119,7 +122,7 @@
     <string name="install_permission_required">설치 권한을 허용한 뒤 돌아오면 바로 설치를 이어갈게요.</string>
     <string name="install_failed">설치 화면을 열지 못했어요. 다운로드된 APK에서 다시 설치를 눌러주세요.</string>
     <string name="generated_app_launch_failed">설치된 앱을 자동으로 열지 못했어요. 앱 목록에서 직접 실행해 주세요.</string>
-    <string name="build_failure_bubble">앱을 완성하지 못했어요.\n\n%1$s\n\n요청 내용은 보존되어 있어요. 다시 시도해도 같은 문제가 발생하면 연구원(010-5064-7903)에게 알려주세요.</string>
+    <string name="build_failure_bubble">앱을 완성하지 못했어요.\n\n%1$s\n\n요청 내용은 보존되어 있어요. 다시 시도해도 같은 문제가 발생하면 연구원(000-0000-0000)에게 알려주세요.</string>
     <string name="message_title_apk">APK</string>
     <string name="artifact_file_label">APK 파일</string>
     <string name="artifact_size_pending">크기 확인 전</string>

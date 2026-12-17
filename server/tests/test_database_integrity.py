@@ -55,14 +55,12 @@ class DatabaseIntegrityTests(unittest.TestCase):
 
             stored_event = database.list_events("task-key")[0]
             self.assertEqual(secret, stored_event["message_text"])
-            self.assertEqual(
-                secret,
-                merged_task_integration_environment(
-                    database,
-                    "task-key",
-                    base_environment={},
-                )["APP_RUNTIME_OPENAI_API_KEY"],
-            )
+            self.assertNotIn("APP_RUNTIME_OPENAI_API_KEY", merged_task_integration_environment(
+                database, "task-key", base_environment={},
+            ))
+            self.assertEqual("server-test-key", merged_task_integration_environment(
+                database, "task-key", base_environment={"OPENAI_API_KEY": "server-test-key"},
+            )["APP_RUNTIME_OPENAI_API_KEY"])
             history = build_agent_conversation_history(database, "task-key")
             self.assertEqual("[OpenAI API 키 등록 완료]", history[0]["content"])
             self.assertNotIn(secret, str(history))

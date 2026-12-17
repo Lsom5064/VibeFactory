@@ -41,6 +41,7 @@ internal fun createVibeHttpClient(
     val clientBuilder = OkHttpClient.Builder()
         // Reuse sockets across screens without sharing their request dispatchers.
         .connectionPool(hostConnectionPool)
+        .addInterceptor(HostRequestFailureRuntime.interceptor)
         .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
         .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
@@ -52,25 +53,35 @@ internal fun createVibeHttpClient(
     return clientBuilder.build()
 }
 
+internal fun createGenerationVibeHttpClient(): OkHttpClient = createVibeHttpClient(
+    // Code-aware request analysis can take 180 seconds, before build queuing.
+    readTimeoutSeconds = 240,
+    callTimeoutSeconds = 300
+)
+
 fun createVibeApiService(
     gson: Gson? = null,
     connectTimeoutSeconds: Long = 15,
     readTimeoutSeconds: Long = 120,
     writeTimeoutSeconds: Long = 120,
-    callTimeoutSeconds: Long? = 150
+    callTimeoutSeconds: Long? = 150,
+    httpClient: OkHttpClient? = null
 ): VibeApiService {
     val converterFactory = gson?.let { GsonConverterFactory.create(it) }
         ?: GsonConverterFactory.create()
 
     return Retrofit.Builder()
         .baseUrl(HostAppConfig.BASE_URL)
-        .client(createVibeHttpClient(
+        .client(httpClient ?: createVibeHttpClient(
             connectTimeoutSeconds, readTimeoutSeconds, writeTimeoutSeconds, callTimeoutSeconds
         ))
         .addConverterFactory(converterFactory)
         .build()
         .create(VibeApiService::class.java)
 }
+
+fun createGenerationVibeApiService(gson: Gson? = null): VibeApiService =
+    createVibeApiService(gson = gson, httpClient = createGenerationVibeHttpClient())
 
 fun createDownloadVibeApiService(gson: Gson? = null): VibeApiService {
     return createVibeApiService(

@@ -356,10 +356,9 @@ class ChatMessageAdapter(
             artifactMeta.text = artifactDisplayMeta(item, context)
             artifactAction.visibility = View.VISIBLE
             artifactAction.text = when {
-                item.artifactDownloading -> item.artifactDownloadProgressText
-                    ?: item.artifactDownloadProgressPercent
+                item.artifactDownloading -> item.artifactDownloadProgressPercent
                         ?.let { context.getString(R.string.download_apk_progress, it) }
-                    ?: context.getString(R.string.download_apk_in_progress)
+                    ?: context.getString(R.string.download_apk_waiting_short)
                 item.artifactInstalled -> context.getString(R.string.open_generated_app)
                 item.artifactCanInstall -> context.getString(R.string.install_apk)
                 else -> context.getString(R.string.artifact_download_action)
@@ -374,7 +373,10 @@ class ChatMessageAdapter(
             body.visibility = View.GONE
             body.maxLines = 1
             body.ellipsize = TextUtils.TruncateAt.END
-            detail.visibility = View.GONE
+            detail.text = if (item.artifactDownloading) item.artifactDownloadProgressText.orEmpty() else ""
+            detail.visibility = if (item.artifactDownloading && !item.artifactDownloadProgressText.isNullOrBlank()) {
+                View.VISIBLE
+            } else View.GONE
             timestamp.setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
         }
 

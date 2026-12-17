@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import copy
 import re
 import shutil
 import subprocess
@@ -8,6 +9,11 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Protocol
+
+try:
+    from .startup_validation import ensure_startup_validation, STARTUP_TEST_CLASS
+except ImportError:
+    from startup_validation import ensure_startup_validation, STARTUP_TEST_CLASS
 
 
 GENERATED_APK_SIDELOAD_VERSION_CODE = 2_100_000_000
@@ -35,6 +41,84 @@ RUNTIME_CONTRACT_RELATIVE_PATHS = (
 APP_INITIALIZER_RELATIVE_PATH = Path(
     "app/src/main/kotlin/kr/ac/kangwon/hai/generated/GeneratedAppInitializer.kt"
 )
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ANDROID_ATTR = "{" + ANDROID_NS + "}"
+
+
+def _component_name(value: str) -> str:
+    return "kr.ac.kangwon.hai.generated" + value if value.startswith(".") else value
+
+
+def _xml_key(element: ET.Element) -> tuple:
+    return (element.tag, tuple(sorted(element.attrib.items())), (element.text or "").strip(),
+            tuple(_xml_key(child) for child in element if isinstance(child.tag, str)))
+
+
+def restore_manifest_contract(template: Path, target: Path) -> bool:
+    """Merge runtime-owned declarations; keep app permissions, components and metadata."""
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(template, target)
+        return True
+    ET.register_namespace("android", ANDROID_NS)
+    tree = ET.parse(target, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    root, base = tree.getroot(), ET.parse(template).getroot()
+    if root.tag != "manifest":
+        raise ValueError("AndroidManifest.xml must have a manifest root")
+    changed = False
+    for required in base.findall("uses-permission"):
+        permission = next((item for item in root.findall("uses-permission")
+                           if item.get(ANDROID_ATTR + "name") == required.get(ANDROID_ATTR + "name")), None)
+        if permission is None:
+            root.append(copy.deepcopy(required))
+            changed = True
+        elif permission.attrib != required.attrib:
+            permission.attrib.clear()
+            permission.attrib.update(required.attrib)
+            changed = True
+    base_queries = base.find("queries")
+    if base_queries is not None:
+        queries = root.find("queries")
+        if queries is None:
+            queries = ET.SubElement(root, "queries")
+        for required in base_queries:
+            if _xml_key(required) not in {_xml_key(child) for child in queries}:
+                queries.append(copy.deepcopy(required))
+                changed = True
+    base_app = base.find("application")
+    app = root.find("application")
+    if base_app is None:
+        raise RuntimeError("Native runtime contract is missing from BaseProject: application")
+    if app is None:
+        root.append(copy.deepcopy(base_app))
+        changed = True
+    else:
+        for key in ("name", "networkSecurityConfig", "usesCleartextTraffic"):
+            attr = ANDROID_ATTR + key
+            if base_app.get(attr) is not None and app.get(attr) != base_app.get(attr):
+                app.set(attr, base_app.get(attr))
+                changed = True
+        for required in base_app.findall("activity"):
+            name = _component_name(required.get(ANDROID_ATTR + "name", ""))
+            activity = next((item for item in app.findall("activity")
+                             if _component_name(item.get(ANDROID_ATTR + "name", "")) == name), None)
+            if activity is None:
+                app.append(copy.deepcopy(required))
+                changed = True
+            else:
+                keys = ("exported",) if name.endswith(".MainActivity") else ("name", "exported", "noHistory", "excludeFromRecents", "theme")
+                for key in keys:
+                    attr = ANDROID_ATTR + key
+                    if required.get(attr) is not None and activity.get(attr) != required.get(attr):
+                        activity.set(attr, required.get(attr))
+                        changed = True
+                for intent in required.findall("intent-filter"):
+                    if _xml_key(intent) not in {_xml_key(child) for child in activity.findall("intent-filter")}:
+                        activity.append(copy.deepcopy(intent))
+                        changed = True
+    if changed:
+        tree.write(target, encoding="utf-8", xml_declaration=True)
+    return changed
 
 
 @dataclass(frozen=True)
@@ -190,6 +274,15 @@ class NativeAndroidProjectBuilder:
 
     def restore_runtime_contracts(self, template_root: Path, project_root: Path) -> tuple[str, ...]:
         restored: list[str] = []
+        # Restore missing server-owned scaffolding without replacing app dependencies.
+        for relative in ("settings.gradle.kts", "build.gradle.kts", "gradlew", "gradlew.bat",
+                         "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
+                         "gradle/libs.versions.toml", "app/build.gradle.kts", "app/src/main/res/values/strings.xml"):
+            source, destination = template_root / relative, project_root / relative
+            if source.is_file() and not destination.exists():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+                restored.append(relative)
         for relative_path in RUNTIME_CONTRACT_RELATIVE_PATHS:
             source = template_root / relative_path
             destination = project_root / relative_path
@@ -211,26 +304,16 @@ class NativeAndroidProjectBuilder:
             initializer_destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(initializer_source, initializer_destination)
             restored.append(APP_INITIALIZER_RELATIVE_PATH.as_posix())
-        manifest_path = project_root / "app/src/main/AndroidManifest.xml"
-        if manifest_path.is_file():
-            android_ns = "http://schemas.android.com/apk/res/android"
-            ET.register_namespace("android", android_ns)
-            manifest = ET.parse(manifest_path, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
-            application = manifest.getroot().find("application")
-            if application is not None:
-                name = "kr.ac.kangwon.hai.generated.UiGuideRestoreActivity"
-                activity = next((item for item in application.findall("activity")
-                                 if item.get(f"{{{android_ns}}}name") in (name, ".UiGuideRestoreActivity")), None)
-                attrs = {"name": name, "exported": "true", "noHistory": "true",
-                         "excludeFromRecents": "true", "theme": "@android:style/Theme.NoDisplay"}
-                if activity is None or any(activity.get(f"{{{android_ns}}}{key}") != value
-                                           for key, value in attrs.items()):
-                    if activity is None:
-                        activity = ET.SubElement(application, "activity")
-                    for key, value in attrs.items():
-                        activity.set(f"{{{android_ns}}}{key}", value)
-                    manifest.write(manifest_path, encoding="utf-8", xml_declaration=True)
-                    restored.append("app/src/main/AndroidManifest.xml")
+        manifest_relative = Path("app/src/main/AndroidManifest.xml")
+        if restore_manifest_contract(template_root / manifest_relative, project_root / manifest_relative):
+            restored.append(manifest_relative.as_posix())
+        network_relative = Path("app/src/main/res/xml/network_security_config.xml")
+        source, destination = template_root / network_relative, project_root / network_relative
+        if source.is_file() and not destination.is_file():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+            restored.append(network_relative.as_posix())
+        restored.extend(ensure_startup_validation(template_root, project_root))
         return tuple(restored)
 
     def apply_identity(
@@ -326,11 +409,6 @@ class NativeAndroidProjectBuilder:
                 "suspendCancellableCoroutine",
                 "invokeOnCancellation { call.cancel() }",
             ),
-            "app/src/main/AndroidManifest.xml": (
-                'android:name=".GeneratedApplication"',
-                'android:name=".MainActivity"',
-                'android:name="android.permission.INTERNET"',
-            ),
         }
         for relative_path, markers in runtime_contracts.items():
             contract_path = project_root / relative_path
@@ -342,6 +420,17 @@ class NativeAndroidProjectBuilder:
             for marker in markers:
                 if marker not in contract_text:
                     issues.append(f"{relative_path}:missing-runtime-contract:{marker}")
+        try:
+            root = ET.parse(project_root / "app/src/main/AndroidManifest.xml").getroot()
+            app = root.find("application")
+            if app is None or _component_name(app.get(ANDROID_ATTR + "name", "")) != "kr.ac.kangwon.hai.generated.GeneratedApplication":
+                issues.append("AndroidManifest.xml:missing-runtime-application")
+            if app is None or not any(_component_name(item.get(ANDROID_ATTR + "name", "")) == "kr.ac.kangwon.hai.generated.MainActivity" for item in app.findall("activity")):
+                issues.append("AndroidManifest.xml:missing-main-activity")
+            if not any(item.get(ANDROID_ATTR + "name") == "android.permission.INTERNET" and not item.get(ANDROID_ATTR + "maxSdkVersion") for item in root.findall("uses-permission")):
+                issues.append("AndroidManifest.xml:missing-runtime-permission:android.permission.INTERNET")
+        except (ET.ParseError, OSError) as exc:
+            issues.append(f"AndroidManifest.xml:{exc}")
         return issues
 
     def ensure_version(
@@ -417,6 +506,11 @@ class NativeAndroidProjectBuilder:
                 key="lint",
                 label="Android lint",
                 command=(gradlew, ":app:lintDebug"),
+            ),
+            BuildStep(
+                key="startup",
+                label="앱 시작·화면 복원 검사",
+                command=(gradlew, ":app:testReleaseUnitTest", "--tests", STARTUP_TEST_CLASS, "--rerun-tasks"),
             ),
             BuildStep(
                 key="build",

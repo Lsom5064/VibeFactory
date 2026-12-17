@@ -69,6 +69,16 @@ interface VibeApiService {
         @Query("phone_number") phoneNumber: String? = null
     ): UiLayoutsResponse
 
+    @Streaming
+    @GET("/tasks/{task_id}/revisions/{revision_label}/ui/resource")
+    suspend fun getRevisionUiResource(
+        @Path("task_id") taskId: String,
+        @Path("revision_label") revisionLabel: String,
+        @Query("resource_path") resourcePath: String,
+        @Query("device_id") deviceId: String,
+        @Query("phone_number") phoneNumber: String? = null
+    ): ResponseBody
+
     @GET("/tasks/{task_id}/ui/editor-context")
     suspend fun getTaskUiEditorContext(
         @Path("task_id") taskId: String,
@@ -186,6 +196,14 @@ interface VibeApiService {
         @Body request: RuntimeErrorReportRequest
     ): JsonElement
 
+    @GET("/tasks/{task_id}/apk-download-status")
+    suspend fun getApkDownloadStatus(
+        @Path("task_id") taskId: String,
+        @Query("request_id") requestId: String,
+        @Query("device_id") deviceId: String,
+        @Query("phone_number") phoneNumber: String? = null
+    ): ApkDownloadStatusResponse
+
     @Streaming
     @GET("/download/{task_id}")
     suspend fun downloadApk(
@@ -194,6 +212,7 @@ interface VibeApiService {
         @Query("user_id") userId: String? = null,
         @Query("phone_number") phoneNumber: String? = null,
         @Query("artifact_path") artifactPath: String? = null,
-        @Header("Range") range: String? = null
+        @Header("Range") range: String? = null,
+        @Query("download_request_id") downloadRequestId: String? = null
     ): Response<ResponseBody>
 }

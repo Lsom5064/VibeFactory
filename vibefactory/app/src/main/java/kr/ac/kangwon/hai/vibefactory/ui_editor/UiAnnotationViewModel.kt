@@ -33,7 +33,9 @@ data class UiAnnotationSession(
     var selectedDeleteTargets: List<UiAnnotationTarget> = emptyList(),
     var referenceCanvasWidthDp: Float? = null,
     var referenceCanvasHeightDp: Float? = null,
-    var previewCanvasHeightDp: Float? = null
+    var previewCanvasHeightDp: Float? = null,
+    val previewViewClasses: Map<String, String> = emptyMap(),
+    val sourceImageBitmaps: Map<String, android.graphics.Bitmap> = emptyMap()
 ) {
     fun replaceAnnotations(value: List<UiAnnotation>) {
         annotations.clear()
@@ -116,7 +118,9 @@ class UiAnnotationViewModel : ViewModel() {
         previewChildren: List<UiPreviewChildDto>,
         previewDynamicTextViewIds: Set<String>,
         previewHiddenViewIds: Set<String>,
-        draft: UiAnnotationDraftRecord?
+        draft: UiAnnotationDraftRecord?,
+        previewViewClasses: Map<String, String> = emptyMap(),
+        sourceImageBitmaps: Map<String, android.graphics.Bitmap> = emptyMap()
     ): UiAnnotationSession {
         val applicable = draft?.takeIf {
             it.baseXmlSha256.equals(document.originalSha256, ignoreCase = true) &&
@@ -132,6 +136,8 @@ class UiAnnotationViewModel : ViewModel() {
             document = document,
             resources = resources,
             unresolvedResourceCount = unresolvedResourceCount,
+            previewViewClasses = previewViewClasses,
+            sourceImageBitmaps = sourceImageBitmaps,
             previewChildren = previewChildren,
             previewDynamicTextViewIds = previewDynamicTextViewIds,
             previewHiddenViewIds = previewHiddenViewIds,

@@ -1,8 +1,37 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, Field
+
+try:
+    from .openai_model_policy import DEFAULT_APP_RUNTIME_MODEL
+except ImportError:
+    from openai_model_policy import DEFAULT_APP_RUNTIME_MODEL  # type: ignore[no-redef]
+
+
+class ClientRequestFailure(BaseModel):
+    request_id: UUID
+    started_at: datetime
+    failed_at: datetime
+    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    server_base_url: str = Field(..., min_length=1)
+    path: str = Field(..., min_length=1)
+    query: list[tuple[str, Optional[str]]] = Field(default_factory=list)
+    request_body: Optional[str] = None
+    task_id: Optional[str] = None
+    error_class: str
+    failure_phase: Literal["request", "response_body"]
+    delivery_state: Literal["unknown", "response_headers_received"]
+    cancelled: bool = False
+    response_status: Optional[int] = None
+
+
+class ClientRequestFailuresRequest(BaseModel):
+    device_id: str = Field(..., min_length=1, max_length=200)
+    failures: list[ClientRequestFailure] = Field(..., min_length=1, max_length=20)
 
 
 class DeviceInfoPayload(BaseModel):
@@ -77,12 +106,12 @@ class TaskUpdateRequest(BaseModel):
 class AppLlmConfigRequest(BaseModel):
     enabled: bool = True
     provider: str = Field(default="openai", min_length=1)
-    model: str = Field(default="gpt-5.4-mini", min_length=1)
+    model: str = Field(default=DEFAULT_APP_RUNTIME_MODEL, min_length=1)
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     system_prompt: Optional[str] = None
     daily_request_limit: int = Field(default=100, ge=1)
-    daily_token_limit: int = Field(default=50000, ge=1)
+    daily_token_limit: int = Field(default=50000, ge=0)
     max_output_tokens: int = Field(default=0, ge=0)
     temperature: float = Field(default=0.4, ge=0.0, le=2.0)
 
@@ -118,3 +147,12 @@ class RuntimeErrorReportRequest(BaseModel):
     stack_trace: str = Field(..., min_length=1)
     error_message: Optional[str] = None
     report_kind: Optional[str] = None
+
+
+class ApkDownloadStatusResponse(BaseModel):
+    task_id: str
+    request_id: str
+    state: Literal["unknown", "preparing", "ready", "failed"]
+    stage: str
+    message: str
+    elapsed_seconds: float = Field(ge=0)

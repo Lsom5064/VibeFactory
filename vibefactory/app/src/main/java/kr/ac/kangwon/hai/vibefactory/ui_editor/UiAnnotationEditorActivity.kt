@@ -440,6 +440,11 @@ class UiAnnotationEditorActivity : AppCompatActivity() {
                         AndroidXmlDocument.parse(documentResponse.xml, documentResponse.sha256) to
                             ResolvedUiResources.from(documentResponse.resource_files)
                     }
+                    val sourceImages = withContext(Dispatchers.IO) {
+                        UiPreviewRasterLoader.load(documentResponse.resource_files, cacheDir) { path ->
+                            apiService.getRevisionUiResource(taskId, revisionLabel, path, deviceId, phoneNumber).use { it.bytes() }
+                        }
+                    }
                     val local = localRequest.await()
                     val remote = remoteRequest.await()
                     val resolvedDraft = withContext(Dispatchers.IO) { reconcileDrafts(document, local, remote) }
@@ -454,7 +459,9 @@ class UiAnnotationEditorActivity : AppCompatActivity() {
                         previewChildren = documentResponse.preview_children,
                         previewDynamicTextViewIds = documentResponse.preview_dynamic_text_view_ids.toSet(),
                         previewHiddenViewIds = documentResponse.preview_hidden_view_ids.toSet(),
-                        draft = resolvedDraft
+                        draft = resolvedDraft,
+                        previewViewClasses = documentResponse.preview_view_classes,
+                        sourceImageBitmaps = sourceImages
                     )
                 }
             }
@@ -571,6 +578,8 @@ class UiAnnotationEditorActivity : AppCompatActivity() {
             document = session.document,
             resources = session.resources,
             canvas = canvas,
+            imageBitmaps = session.sourceImageBitmaps,
+            previewViewClasses = session.previewViewClasses,
             previewChildren = session.previewChildren,
             dynamicTextViewIds = session.previewDynamicTextViewIds,
             hiddenViewIds = session.previewHiddenViewIds
@@ -1672,7 +1681,13 @@ class UiAnnotationEditorActivity : AppCompatActivity() {
         return viewModel.initialize(taskId, revisionLabel, layout, parsed,
             ResolvedUiResources.from(document.resource_files), document.unresolved_resources.size,
             document.preview_children, document.preview_dynamic_text_view_ids.toSet(),
-            document.preview_hidden_view_ids.toSet(), draft)
+            document.preview_hidden_view_ids.toSet(), draft,
+            previewViewClasses = document.preview_view_classes,
+            sourceImageBitmaps = withContext(Dispatchers.IO) {
+                UiPreviewRasterLoader.load(document.resource_files, cacheDir) { path ->
+                    apiService.getRevisionUiResource(taskId, revisionLabel, path, deviceId, phone).use { it.bytes() }
+                }
+            })
     }
 
     private suspend fun renderForSave(session: UiAnnotationSession, index: Int, total: Int) {

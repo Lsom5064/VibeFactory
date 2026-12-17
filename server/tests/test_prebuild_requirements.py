@@ -7,6 +7,7 @@ from server.prebuild_requirements import (
     missing_blocking_requirements,
     pending_participant_credential_requirement,
     resolve_prebuild_requirements,
+    server_openai_api_key,
 )
 
 
@@ -14,6 +15,7 @@ class PrebuildRequirementsTests(unittest.TestCase):
     def test_google_maps_request_is_blocked_until_key_is_registered(self) -> None:
         requirements = resolve_prebuild_requirements(
             "Google Maps와 Places API로 주변 카페를 보여주는 앱",
+            [{"id": "google_maps_platform", "provider_id": "google_maps_platform"}],
             environment={},
             package_name="kr.example.cafes",
         )
@@ -31,6 +33,7 @@ class PrebuildRequirementsTests(unittest.TestCase):
     def test_key_without_android_package_registration_remains_blocked(self) -> None:
         requirements = resolve_prebuild_requirements(
             "구글 지도와 Places SDK를 사용하는 앱",
+            [{"id": "google_maps_platform", "provider_id": "google_maps_platform"}],
             environment={"GOOGLE_MAPS_API_KEY": "registered-secret"},
             package_name="kr.example.cafes",
         )
@@ -47,6 +50,7 @@ class PrebuildRequirementsTests(unittest.TestCase):
         }
         requirements = resolve_prebuild_requirements(
             "구글 지도와 Places SDK를 사용하는 앱",
+            [{"id": "google_maps_platform", "provider_id": "google_maps_platform"}],
             environment=environment,
             package_name="kr.example.cafes",
         )
@@ -90,7 +94,8 @@ class PrebuildRequirementsTests(unittest.TestCase):
 
     def test_participant_can_register_simple_api_key_in_chat(self) -> None:
         requirements = resolve_prebuild_requirements(
-            "OpenAI API를 이용한 AI 상담 앱",
+            "OpenWeather API를 사용하는 앱",
+            [{"id": "weather", "provider_id": "openweather"}],
             environment={},
             package_name="kr.example.chat",
         )
@@ -100,20 +105,41 @@ class PrebuildRequirementsTests(unittest.TestCase):
         self.assertIsNotNone(requirement)
         assert requirement is not None
         self.assertEqual("participant", requirement["setup_owner"])
-        self.assertEqual("APP_RUNTIME_OPENAI_API_KEY", requirement["participant_credential_environment"])
+        self.assertEqual("OPENWEATHER_API_KEY", requirement["participant_credential_environment"])
         guidance = format_prebuild_requirements(requirements)
         self.assertIn("API 키 입력 필요", guidance)
         self.assertIn("이 채팅에 입력", guidance)
         self.assertEqual(
-            "sk-test_1234567890",
-            extract_participant_credential("API 키: sk-test_1234567890", requirement),
+            "a" * 32,
+            extract_participant_credential("API 키: " + "a" * 32, requirement),
         )
         self.assertEqual("", extract_participant_credential("키를 어디서 발급받나요?", requirement))
+
+    def test_openai_is_server_managed_even_when_the_server_key_is_missing(self) -> None:
+        requirements = resolve_prebuild_requirements("AI 분석", [{"provider_id": "openai"}], environment={})
+        self.assertFalse(requirements[0]["configured"])
+        self.assertFalse(requirements[0]["participant_can_register"])
+        self.assertIsNone(pending_participant_credential_requirement(requirements))
+        self.assertNotIn("이 채팅에 입력", format_prebuild_requirements(requirements))
+
+    def test_registered_server_key_satisfies_openai_without_disclosing_it(self) -> None:
+        for key_name in ("APP_RUNTIME_OPENAI_API_KEY", "OPENAI_API_KEY"):
+            with self.subTest(key_name=key_name):
+                requirements = resolve_prebuild_requirements(
+                    "AI 분석", [{"provider_id": "openai"}], environment={key_name: "server-test-secret"},
+                )
+                self.assertTrue(requirements[0]["configured"])
+                self.assertEqual([], missing_blocking_requirements(requirements))
+                self.assertNotIn("server-test-secret", str(requirements))
+
+    def test_dedicated_runtime_key_takes_precedence_over_general_server_key(self) -> None:
+        self.assertEqual("dedicated", server_openai_api_key({"APP_RUNTIME_OPENAI_API_KEY": "dedicated", "OPENAI_API_KEY": "general"}))
 
     def test_participant_key_marks_requirement_ready_and_is_injected_only_at_build(self) -> None:
         environment = {"OPENWEATHER_API_KEY": "configured-unit-test-value"}
         requirements = resolve_prebuild_requirements(
             "실시간 날씨 예보 앱",
+            [{"id": "weather", "provider_id": "openweather"}],
             environment=environment,
         )
 

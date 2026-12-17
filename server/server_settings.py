@@ -2,15 +2,28 @@ from __future__ import annotations
 
 import logging
 import os
+import platform
 import shlex
-from dataclasses import dataclass
+import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 
 try:
-    from .prebuild_requirements import EXTERNAL_CREDENTIAL_ENV_KEYS
+    from .openai_model_policy import (
+        DEFAULT_APP_RUNTIME_MODEL, DEFAULT_CODEX_MODEL, DEFAULT_INTENT_MODEL,
+        normalize_response_reasoning_effort,
+    )
 except ImportError:
-    from prebuild_requirements import EXTERNAL_CREDENTIAL_ENV_KEYS  # type: ignore[no-redef]
+    from openai_model_policy import (  # type: ignore[no-redef]
+        DEFAULT_APP_RUNTIME_MODEL, DEFAULT_CODEX_MODEL, DEFAULT_INTENT_MODEL,
+        normalize_response_reasoning_effort,
+    )
+
+try:
+    from .prebuild_requirements import EXTERNAL_CREDENTIAL_ENV_KEYS, server_openai_api_key
+except ImportError:
+    from prebuild_requirements import EXTERNAL_CREDENTIAL_ENV_KEYS, server_openai_api_key  # type: ignore[no-redef]
 
 
 GENERATED_APP_SIGNING_ENV_KEYS = (
@@ -23,6 +36,8 @@ SUBPROCESS_SECRET_ENV_KEYS = (
     *GENERATED_APP_SIGNING_ENV_KEYS,
     *EXTERNAL_CREDENTIAL_ENV_KEYS,
     "ADMIN_API_TOKEN",
+    "OPENAI_API_KEY",
+    "INTENT_AGENT_API_KEY",
 )
 
 
@@ -72,21 +87,39 @@ def default_base_project_path(root: Path) -> Path:
 
 
 def detect_codex_binary() -> str:
-    native_codex = (
-        Path.home()
-        / ".npm-global"
-        / "lib"
-        / "node_modules"
-        / "@openai"
-        / "codex"
-        / "vendor"
-        / "aarch64-apple-darwin"
-        / "codex"
-        / "codex"
-    )
+    # Current npm releases keep the native CLI in a platform package. Prefer
+    # that executable to the JS launcher so an incompatible Node installation
+    # cannot prevent an otherwise usable Codex CLI from starting.
+    machine = platform.machine().lower()
+    architecture = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(machine)
+    system = {"Darwin": "darwin", "Linux": "linux", "Windows": "win32"}.get(platform.system())
+    triples = {
+        ("darwin", "arm64"): "aarch64-apple-darwin",
+        ("darwin", "x64"): "x86_64-apple-darwin",
+        ("linux", "arm64"): "aarch64-unknown-linux-musl",
+        ("linux", "x64"): "x86_64-unknown-linux-musl",
+        ("win32", "arm64"): "aarch64-pc-windows-msvc",
+        ("win32", "x64"): "x86_64-pc-windows-msvc",
+    }
+    roots = [Path.home() / ".npm-global" / "lib" / "node_modules" / "@openai" / "codex"]
+    on_path = shutil.which("codex")
+    if on_path:
+        launcher = Path(on_path).resolve()
+        if launcher.name == "codex.js" and launcher.parent.name == "bin":
+            roots.insert(0, launcher.parent.parent)
+    triple = triples.get((system, architecture))
+    if triple:
+        filename = "codex.exe" if system == "win32" else "codex"
+        for root in dict.fromkeys(roots):
+            candidates = (
+                root / "node_modules" / "@openai" / f"codex-{system}-{architecture}" / "vendor" / triple / "bin" / filename,
+                root / "vendor" / triple / "bin" / filename,
+                root / "vendor" / triple / "codex" / filename,
+            )
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
     user_local_codex = Path.home() / ".npm-global" / "bin" / "codex"
-    if native_codex.exists():
-        return str(native_codex)
     if user_local_codex.exists():
         return str(user_local_codex)
     return "codex"
@@ -112,7 +145,7 @@ def default_codex_command(root: Path) -> str:
         "--skip-git-repo-check",
         "--json",
     ]
-    codex_model = os.getenv("CODEX_MODEL", "gpt-5.6-sol").strip() or "gpt-5.6-sol"
+    codex_model = os.getenv("CODEX_MODEL", DEFAULT_CODEX_MODEL).strip() or DEFAULT_CODEX_MODEL
     args.extend(["--model", shlex.quote(codex_model)])
     reasoning_effort = os.getenv("CODEX_REASONING_EFFORT", "default").strip().lower() or "default"
     if reasoning_effort == "default":
@@ -191,7 +224,7 @@ class Settings:
     app_runtime_enabled_by_default: bool
     app_runtime_provider: str
     app_runtime_model: str
-    app_runtime_api_key: str
+    app_runtime_api_key: str = field(repr=False)
     app_runtime_base_url: str
     app_runtime_system_prompt: str
     app_runtime_daily_request_limit: int
@@ -199,19 +232,31 @@ class Settings:
     app_runtime_max_output_tokens: int
     app_runtime_temperature: float
     generated_app_keystore_path: str
-    generated_app_keystore_password: str
+    generated_app_keystore_password: str = field(repr=False)
     generated_app_key_alias: str
-    generated_app_key_password: str
+    generated_app_key_password: str = field(repr=False)
     shared_build_cache_enabled: bool
-    admin_api_token: str
+    admin_api_token: str = field(repr=False)
     lint_recovery_max_attempts: int = 2
     lint_recovery_timeout_seconds: int = 600
+    intent_agent_reasoning_effort: str = "low"
+    app_runtime_reasoning_effort: str = "low"
+    intent_agent_max_retries: int = 1
+    intent_agent_total_timeout_seconds: int = 110
+
+    @property
+    def build_recovery_max_attempts(self) -> int:
+        return self.lint_recovery_max_attempts
+
+    @property
+    def build_recovery_timeout_seconds(self) -> int:
+        return self.lint_recovery_timeout_seconds
 
 
 def load_settings() -> Settings:
     root = Path(__file__).resolve().parent
     mock_codex = os.getenv("MOCK_CODEX", "0") == "1"
-    runtime_api_key = os.getenv("APP_RUNTIME_OPENAI_API_KEY", "").strip()
+    runtime_api_key = server_openai_api_key(os.environ)
     runtime_enabled_default = env_flag("APP_RUNTIME_ENABLED", bool(runtime_api_key))
     codex_timeout_raw = int(os.getenv("CODEX_TIMEOUT_SECONDS", "0"))
     codex_timeout_seconds = codex_timeout_raw if codex_timeout_raw > 0 else None
@@ -233,8 +278,8 @@ def load_settings() -> Settings:
         ),
         codex_command=os.getenv("CODEX_COMMAND", default_codex_command(root)),
         codex_timeout_seconds=codex_timeout_seconds,
-        lint_recovery_max_attempts=max(0, min(2, int(os.getenv("LINT_RECOVERY_MAX_ATTEMPTS", "2")))),
-        lint_recovery_timeout_seconds=max(1, min(600, int(os.getenv("LINT_RECOVERY_TIMEOUT_SECONDS", "600")))),
+        lint_recovery_max_attempts=max(0, min(2, int(os.getenv("BUILD_RECOVERY_MAX_ATTEMPTS", os.getenv("LINT_RECOVERY_MAX_ATTEMPTS", "2"))))),
+        lint_recovery_timeout_seconds=max(1, min(600, int(os.getenv("BUILD_RECOVERY_TIMEOUT_SECONDS", os.getenv("LINT_RECOVERY_TIMEOUT_SECONDS", "600"))))),
         server_base_url=os.getenv("SERVER_BASE_URL", "http://127.0.0.1:8000").rstrip("/"),
         max_concurrent_codex_runs=max(1, int(os.getenv("MAX_CONCURRENT_CODEX_RUNS", "1"))),
         db_path=resolve_path(os.getenv("DB_PATH", ""), root / "native_tasks.db", root),
@@ -246,12 +291,17 @@ def load_settings() -> Settings:
         mock_codex=mock_codex,
         status_log_line_limit=max(1, int(os.getenv("STATUS_LOG_LINE_LIMIT", "50"))),
         intent_agent_enabled=env_flag("INTENT_AGENT_ENABLED", not mock_codex),
-        intent_agent_model=os.getenv("INTENT_AGENT_MODEL", "gpt-5.4").strip() or "gpt-5.4",
-        intent_agent_timeout_seconds=max(5, int(os.getenv("INTENT_AGENT_TIMEOUT_SECONDS", "20"))),
+        intent_agent_model=os.getenv("INTENT_AGENT_MODEL", DEFAULT_INTENT_MODEL).strip() or DEFAULT_INTENT_MODEL,
+        intent_agent_reasoning_effort=normalize_response_reasoning_effort(
+            os.getenv("INTENT_AGENT_REASONING_EFFORT", "low"),
+        ),
+        intent_agent_timeout_seconds=max(5, min(180, int(os.getenv("INTENT_AGENT_TIMEOUT_SECONDS", "60")))),
+        intent_agent_max_retries=max(0, min(2, int(os.getenv("INTENT_AGENT_MAX_RETRIES", "1")))),
+        intent_agent_total_timeout_seconds=max(5, min(180, int(os.getenv("INTENT_AGENT_TOTAL_TIMEOUT_SECONDS", "110")))),
         codex_existing_task_followup_enabled=env_flag("CODEX_EXISTING_TASK_FOLLOWUP_ENABLED", True),
         codex_followup_decision_timeout_seconds=max(
             10,
-            int(os.getenv("CODEX_FOLLOWUP_DECISION_TIMEOUT_SECONDS", "90")),
+            min(180, int(os.getenv("CODEX_FOLLOWUP_DECISION_TIMEOUT_SECONDS", "180"))),
         ),
         codex_followup_reasoning_effort=normalize_codex_reasoning_effort(
             os.getenv("CODEX_FOLLOWUP_REASONING_EFFORT", "low"),
@@ -259,7 +309,10 @@ def load_settings() -> Settings:
         ),
         app_runtime_enabled_by_default=runtime_enabled_default,
         app_runtime_provider=os.getenv("APP_RUNTIME_PROVIDER", "openai").strip() or "openai",
-        app_runtime_model=os.getenv("APP_RUNTIME_MODEL", "gpt-5.4-mini").strip() or "gpt-5.4-mini",
+        app_runtime_model=os.getenv("APP_RUNTIME_MODEL", DEFAULT_APP_RUNTIME_MODEL).strip() or DEFAULT_APP_RUNTIME_MODEL,
+        app_runtime_reasoning_effort=normalize_response_reasoning_effort(
+            os.getenv("APP_RUNTIME_REASONING_EFFORT", "low"),
+        ),
         app_runtime_api_key=runtime_api_key,
         app_runtime_base_url=(
             os.getenv("APP_RUNTIME_BASE_URL", "https://api.openai.com/v1/responses").strip()

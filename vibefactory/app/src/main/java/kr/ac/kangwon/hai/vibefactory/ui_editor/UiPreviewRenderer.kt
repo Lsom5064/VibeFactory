@@ -11,6 +11,15 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.RelativeLayout
+import android.widget.HorizontalScrollView
+import android.widget.TableLayout
+import android.widget.TableRow
+import android.widget.GridLayout
+import android.widget.RadioGroup
+import android.widget.SeekBar
+import android.widget.RatingBar
+import android.graphics.drawable.BitmapDrawable
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.CompoundButton
@@ -51,6 +60,7 @@ class UiPreviewRenderer(private val context: Context) {
     private var dynamicTextViewIds: Set<String> = emptySet()
     private var hiddenViewIds: Set<String> = emptySet()
     private var representativeContent = false
+    private var previewViewClasses: Map<String, String> = emptyMap()
 
     fun render(
         document: AndroidXmlDocument,
@@ -60,8 +70,10 @@ class UiPreviewRenderer(private val context: Context) {
         previewChildren: List<UiPreviewChildDto> = emptyList(),
         dynamicTextViewIds: Set<String> = emptySet(),
         hiddenViewIds: Set<String> = emptySet(),
-        representativeContent: Boolean = false
+        representativeContent: Boolean = false,
+        previewViewClasses: Map<String, String> = emptyMap()
     ): UiPreviewRenderResult {
+        this.previewViewClasses = previewViewClasses
         this.resources = resources
         this.imageBitmaps = imageBitmaps
         previewChildrenByContainer = previewChildren.groupBy(UiPreviewChildDto::container_id)
@@ -91,11 +103,11 @@ class UiPreviewRenderer(private val context: Context) {
         view.tag = node.stableId
         applyCommonAttributes(view, node)
 
-        if (view is ViewGroup && node.supported && view !is RecyclerView) {
+        if (view is ViewGroup && view !is RecyclerView) {
             view.clipChildren = false
             view.clipToPadding = false
             node.children.forEachIndexed { index, child ->
-                if ((view is ScrollView || view is NestedScrollView) && index > 0) {
+                if ((view is ScrollView || view is NestedScrollView || view is HorizontalScrollView) && index > 0) {
                     warnings += "${node.simpleTag} can display only its first child"
                     return@forEachIndexed
                 }
@@ -118,7 +130,27 @@ class UiPreviewRenderer(private val context: Context) {
         return view
     }
 
-    private fun createView(node: UiNode): View = when (node.simpleTag) {
+    private fun createView(node: UiNode): View = when (UiPreviewViewTypes.tag(node, previewViewClasses)) {
+        "RelativeLayout" -> RelativeLayout(context)
+        "HorizontalScrollView" -> HorizontalScrollView(context).apply { isFillViewport = true }
+        "TableLayout" -> TableLayout(context)
+        "TableRow" -> TableRow(context)
+        "GridLayout" -> GridLayout(context).apply {
+            columnCount = previewAndroidValue(node, "columnCount")?.toIntOrNull()?.coerceIn(1, 100) ?: 2
+            previewAndroidValue(node, "rowCount")?.toIntOrNull()?.coerceIn(1, 100)?.let { rowCount = it }
+        }
+        "RadioGroup" -> RadioGroup(context).apply {
+            orientation = if (previewAndroidValue(node, "orientation") == "horizontal") LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        }
+        "SeekBar" -> SeekBar(context).apply {
+            max = previewAndroidValue(node, "max")?.toIntOrNull()?.coerceAtLeast(1) ?: 100
+            progress = previewAndroidValue(node, "progress")?.toIntOrNull() ?: 0
+        }
+        "RatingBar" -> RatingBar(context).apply {
+            numStars = previewAndroidValue(node, "numStars")?.toIntOrNull()?.coerceIn(1, 10) ?: 5
+            rating = previewAndroidValue(node, "rating")?.toFloatOrNull() ?: 0f
+            setIsIndicator(true)
+        }
         "ConstraintLayout" -> ConstraintLayout(context)
         "CoordinatorLayout" -> FrameLayout(context)
         "LinearLayout" -> LinearLayout(context).apply {
@@ -171,14 +203,15 @@ class UiPreviewRenderer(private val context: Context) {
             elevation = dp(1).toFloat()
         }
         "RecyclerView" -> RecyclerView(context).apply {
-            layoutManager = LinearLayoutManager(context)
+            layoutManager = LinearLayoutManager(context,
+                if (previewAndroidValue(node, "orientation") == "horizontal") RecyclerView.HORIZONTAL else RecyclerView.VERTICAL, false)
             adapter = DummyAdapter(node)
         }
         else -> lockedPlaceholder(node)
     }
 
     private fun applyImageSource(view: ImageView, node: UiNode): Boolean {
-        val bitmap = imageBitmaps[node.stableId]
+        val bitmap = imageBitmaps[node.stableId] ?: imageBitmaps[imageSource(node)]
         if (bitmap != null) {
             view.setImageBitmap(bitmap)
             return true
@@ -233,6 +266,8 @@ class UiPreviewRenderer(private val context: Context) {
         applyPadding(view, node)
 
         drawable(previewAndroidValue(node, "background"))?.let { view.background = it }
+        (previewAndroidValue(node, "backgroundTint") ?: previewAppValue(node, "backgroundTint"))
+            ?.let(resources::color)?.let(::parseColor)?.let { view.backgroundTintList = android.content.res.ColorStateList.valueOf(it) }
         if (view is TextView) {
             resources.text(previewAndroidValue(node, "text"))?.let { view.text = it }
             resources.text(previewAndroidValue(node, "hint"))?.let { view.hint = it }
@@ -258,6 +293,8 @@ class UiPreviewRenderer(private val context: Context) {
             previewAndroidValue(node, "checked")?.toBooleanStrictOrNull()?.let { view.isChecked = it }
         }
         if (view is ImageView) {
+            (previewAndroidValue(node, "tint") ?: previewAppValue(node, "tint"))
+                ?.let(resources::color)?.let(::parseColor)?.let { view.imageTintList = android.content.res.ColorStateList.valueOf(it) }
             view.scaleType = when (previewAndroidValue(node, "scaleType")) {
                 "centerCrop" -> ImageView.ScaleType.CENTER_CROP
                 "fitCenter" -> ImageView.ScaleType.FIT_CENTER
@@ -270,7 +307,7 @@ class UiPreviewRenderer(private val context: Context) {
             parseGravity(previewAndroidValue(node, "gravity"))?.let { view.gravity = it }
         }
         val resourceName = resourceIdName(node.androidAttribute("id"))
-        if (resourceName in hiddenViewIds) view.visibility = View.GONE
+        if (resourceName in hiddenViewIds && node.toolsAttribute("visibility") == null) view.visibility = View.GONE
     }
 
     private fun addPreviewChildren(parent: ViewGroup, node: UiNode) {
@@ -286,6 +323,7 @@ class UiPreviewRenderer(private val context: Context) {
                     resources = resources,
                     canvas = holder,
                     imageBitmaps = imageBitmaps,
+                    previewViewClasses = previewViewClasses,
                     representativeContent = true
                 )
                 val sample = holder.getChildAt(0) ?: return@repeat
@@ -354,6 +392,33 @@ class UiPreviewRenderer(private val context: Context) {
             fallback = ViewGroup.LayoutParams.WRAP_CONTENT
         )
         return when (parent) {
+            is RelativeLayout -> RelativeLayout.LayoutParams(width, height).apply {
+                applyMargins(this, node)
+                mapOf("layout_above" to RelativeLayout.ABOVE, "layout_below" to RelativeLayout.BELOW,
+                    "layout_toStartOf" to RelativeLayout.START_OF, "layout_toEndOf" to RelativeLayout.END_OF,
+                    "layout_toLeftOf" to RelativeLayout.LEFT_OF, "layout_toRightOf" to RelativeLayout.RIGHT_OF,
+                    "layout_alignStart" to RelativeLayout.ALIGN_START, "layout_alignEnd" to RelativeLayout.ALIGN_END,
+                    "layout_alignTop" to RelativeLayout.ALIGN_TOP, "layout_alignBottom" to RelativeLayout.ALIGN_BOTTOM
+                ).forEach { (attribute, rule) -> resourceIdName(previewAndroidValue(node, attribute))?.let(androidIds::get)?.let { addRule(rule, it) } }
+                mapOf("layout_alignParentTop" to RelativeLayout.ALIGN_PARENT_TOP, "layout_alignParentBottom" to RelativeLayout.ALIGN_PARENT_BOTTOM,
+                    "layout_alignParentStart" to RelativeLayout.ALIGN_PARENT_START, "layout_alignParentEnd" to RelativeLayout.ALIGN_PARENT_END,
+                    "layout_centerInParent" to RelativeLayout.CENTER_IN_PARENT, "layout_centerHorizontal" to RelativeLayout.CENTER_HORIZONTAL,
+                    "layout_centerVertical" to RelativeLayout.CENTER_VERTICAL
+                ).forEach { (attribute, rule) -> if (previewAndroidValue(node, attribute) == "true") addRule(rule) }
+            }
+            is GridLayout -> GridLayout.LayoutParams().apply {
+                this.width = width; this.height = height; applyMargins(this, node)
+                val column = previewAndroidValue(node, "layout_column")?.toIntOrNull() ?: GridLayout.UNDEFINED
+                val row = previewAndroidValue(node, "layout_row")?.toIntOrNull() ?: GridLayout.UNDEFINED
+                columnSpec = GridLayout.spec(column, previewAndroidValue(node, "layout_columnSpan")?.toIntOrNull()?.coerceAtLeast(1) ?: 1)
+                rowSpec = GridLayout.spec(row, previewAndroidValue(node, "layout_rowSpan")?.toIntOrNull()?.coerceAtLeast(1) ?: 1)
+            }
+            is TableRow -> TableRow.LayoutParams(width, height).apply {
+                applyMargins(this, node)
+                weight = previewAndroidValue(node, "layout_weight")?.toFloatOrNull() ?: 0f
+                span = previewAndroidValue(node, "layout_span")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            }
+            is TableLayout -> TableLayout.LayoutParams(width, height).apply { applyMargins(this, node) }
             is ConstraintLayout -> ConstraintLayout.LayoutParams(width, height).apply {
                 applyMargins(this, node)
                 constraint(node, "layout_constraintStart_toStartOf")?.let { startToStart = it }
@@ -492,6 +557,7 @@ class UiPreviewRenderer(private val context: Context) {
             ?: resources.styleValue(node.unqualifiedAttribute("style"), APP_NAMESPACE_URI, "srcCompat")
 
     private fun drawable(value: String?): Drawable? {
+        imageBitmaps[value]?.let { return BitmapDrawable(context.resources, it) }
         resources.color(value)?.let(::parseColor)?.let { return ColorDrawable(it) }
         val xml = resources.drawableXml(value) ?: return null
         return parseXmlDrawable(xml)
@@ -500,6 +566,7 @@ class UiPreviewRenderer(private val context: Context) {
     private fun parseXmlDrawable(xml: String): Drawable? = runCatching {
         val root = SecureAndroidXml.parse(xml).documentElement
         when (root.tagName.substringAfterLast('.')) {
+            "vector" -> UiPreviewVectorDrawable(xml, resources, density)
             "shape" -> parseShapeDrawable(root)
             "selector" -> root.childElements().firstNotNullOfOrNull { item ->
                 if (item.tagName.substringAfterLast('.') != "item") return@firstNotNullOfOrNull null
@@ -569,7 +636,9 @@ class UiPreviewRenderer(private val context: Context) {
                         document = sampleDocument,
                         resources = resources,
                         canvas = container,
-                        imageBitmaps = imageBitmaps
+                        imageBitmaps = imageBitmaps,
+                        previewViewClasses = previewViewClasses,
+                        representativeContent = true
                     )
                     return DummyViewHolder(container)
                 }

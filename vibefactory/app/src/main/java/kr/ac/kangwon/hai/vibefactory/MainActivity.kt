@@ -125,6 +125,7 @@ class MainActivity : AppCompatActivity() {
     private val timestampFormatter = KoreanTimestampFormatter()
 
     private lateinit var apiService: VibeApiService
+    private lateinit var generationApiService: VibeApiService
     private lateinit var downloadApiService: VibeApiService
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var mainContent: FrameLayout
@@ -230,6 +231,7 @@ class MainActivity : AppCompatActivity() {
     private var downloadingApkUrl: String? = null
     private var downloadingArtifactPath: String? = null
     private var downloadProgressPercent: Int? = null
+    private var downloadPreparationMessage: String? = null
     private var downloadProgressBytes: Long = 0L
     private var skipNextResumeRestore: Boolean = false
     private var hasAttemptedPhonePermissionRequest: Boolean = false
@@ -804,6 +806,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupNetwork() {
         apiService = createVibeApiService(gson = gson)
+        generationApiService = createGenerationVibeApiService(gson = gson)
         downloadApiService = createDownloadVibeApiService(gson = gson)
     }
 
@@ -1690,7 +1693,7 @@ class MainActivity : AppCompatActivity() {
                 renderState()
 
                 logApiRequest("/generate", deviceId = deviceId)
-                val response = apiService.generateApp(
+                val response = generationApiService.generateApp(
                     BuildRequest(
                         task_id = sourceTaskId,
                         prompt = prompt,
@@ -3007,10 +3010,8 @@ ${record.stackTrace}
         if (normalizedTaskId !in loadedTaskChatIds && loadedMessages.isNotEmpty()) {
             taskConversationMessages[normalizedTaskId] = loadedMessages.toMutableList()
             taskTimelineRenderCache.markChanged(normalizedTaskId)
-            TimelineCursorPolicy.restoredCursor(
-                taskId = normalizedTaskId,
-                messageIds = loadedMessages.map(ChatMessage::id)
-            )?.let { cursor -> taskTimelineEventCursorById[normalizedTaskId] = cursor }
+            // The first fetch after reopening must reconcile the cached history.
+            // A cursor inferred from an APK bubble can skip older unbound messages.
         }
         loadedTaskChatIds += normalizedTaskId
         return true
@@ -3245,7 +3246,8 @@ ${record.stackTrace}
         downloadingApkTaskId = normalizedTaskId
         downloadingApkUrl = normalizedUrl
         downloadingArtifactPath = normalizedArtifactPath
-        downloadProgressPercent = 0
+        downloadProgressPercent = null
+        downloadPreparationMessage = getString(R.string.download_apk_preparing_request)
         downloadProgressBytes = 0L
         screenState = screenState.copy(
             currentStatus = getString(R.string.download_apk_in_progress),
@@ -3269,6 +3271,19 @@ ${record.stackTrace}
                     artifactPath = normalizedArtifactPath,
                     deviceId = deviceId,
                     phoneNumber = userIdentity.phoneNumber,
+                    preparationApiService = apiService,
+                    onPreparing = { feedback ->
+                        withContext(Dispatchers.Main) {
+                            downloadPreparationMessage = if (feedback.elapsedSeconds >= 10L) {
+                                getString(R.string.download_apk_preparing_elapsed, feedback.message, feedback.elapsedSeconds)
+                            } else feedback.message
+                            downloadProgressPercent = null
+                            if (screenState.selectedTaskId == normalizedTaskId) {
+                                screenState = screenState.copy(statusDetail = currentDownloadProgressText())
+                            }
+                            renderState()
+                        }
+                    },
                     onProgress = { progress ->
                         val renderDecision = progressRenderPolicy.evaluate(
                             downloadedBytes = progress.downloadedBytes,
@@ -3277,6 +3292,7 @@ ${record.stackTrace}
                         )
                         if (renderDecision.shouldRender) {
                             withContext(Dispatchers.Main) {
+                                downloadPreparationMessage = null
                                 downloadProgressPercent = renderDecision.percent
                                 downloadProgressBytes = progress.downloadedBytes
                                 screenState = screenState.copy(
@@ -3291,6 +3307,9 @@ ${record.stackTrace}
                     onRetry = { attempt, maxAttempts ->
                         progressRenderPolicy.reset()
                         withContext(Dispatchers.Main) {
+                            downloadPreparationMessage = getString(R.string.download_apk_retrying, attempt, maxAttempts)
+                            downloadProgressPercent = null
+                            downloadProgressBytes = 0L
                             screenState = screenState.copy(
                                 currentStatus = getString(R.string.download_apk_in_progress),
                                 statusDetail = getString(R.string.download_apk_retrying, attempt, maxAttempts),
@@ -3315,6 +3334,7 @@ ${record.stackTrace}
                     downloadingApkUrl = null
                     downloadingArtifactPath = null
                     downloadProgressPercent = null
+                    downloadPreparationMessage = null
                     downloadProgressBytes = 0L
                     downloadTaskId?.let { markArtifactDownloaded(it, normalizedUrl, normalizedArtifactPath, apkFile) }
                     downloadTaskId?.let { taskId ->
@@ -3361,6 +3381,7 @@ ${record.stackTrace}
                     downloadingApkUrl = null
                     downloadingArtifactPath = null
                     downloadProgressPercent = null
+                    downloadPreparationMessage = null
                     downloadProgressBytes = 0L
                     logApiFailure("/download/{task_id}", taskId = downloadTaskId, deviceId = deviceId, throwable = e)
                     downloadTaskId?.let { taskId ->
@@ -4060,6 +4081,7 @@ ${record.stackTrace}
     }
 
     private fun currentDownloadProgressText(): String {
+        downloadPreparationMessage?.let { return it }
         downloadProgressPercent?.let { return getString(R.string.download_apk_progress, it) }
         if (downloadProgressBytes > 0L) {
             return getString(R.string.download_apk_progress_bytes, formatDownloadBytes(downloadProgressBytes))
@@ -4201,7 +4223,10 @@ ${record.stackTrace}
                 ?: existing.artifactDownloadProgressPercent,
             artifactDownloadProgressText = incoming.artifactDownloadProgressText
                 ?: existing.artifactDownloadProgressText,
-            createdAt = existing.createdAt ?: incoming.createdAt
+            createdAt = existing.createdAt ?: incoming.createdAt,
+            serverEventId = incoming.serverEventId ?: existing.serverEventId,
+            serverEventSequence = incoming.serverEventSequence ?: existing.serverEventSequence,
+            serverCreatedAt = incoming.serverCreatedAt ?: existing.serverCreatedAt
         )
     }
 
@@ -4441,29 +4466,34 @@ ${record.stackTrace}
         if (isDownloadingApk) return
         val taskId = message.artifactTaskId?.trim().orEmpty()
         if (taskId.isBlank()) return
+        val artifactPath = message.artifactApkPath?.trim()?.takeIf { it.isNotBlank() }
+        val artifactUrl = message.artifactApkUrl?.trim()?.takeIf { it.isNotBlank() }
+        val artifactIdentity = ApkArtifactActionHandler.artifactIdentity(
+            taskId,
+            artifactUrl,
+            artifactPath
+        )
         val packageName = message.artifactPackageName?.trim()?.takeIf { it.isNotBlank() }
         if (
             packageName != null &&
             ApkArtifactActionHandler.shouldLaunchInstalledArtifact(
-                packageInstalled = isPackageInstalled(packageName)
+                packageInstalled = isPackageInstalled(packageName),
+                installedArtifactMatches = ApkArtifactActionHandler.installedArtifactMatches(
+                    this,
+                    packageName,
+                    artifactIdentity
+                )
             )
         ) {
             launchGeneratedApp(packageName)
             return
         }
-        val artifactPath = message.artifactApkPath?.trim()?.takeIf { it.isNotBlank() }
-        val artifactUrl = message.artifactApkUrl?.trim()?.takeIf { it.isNotBlank() }
         val apkUrl = artifactUrl ?: persistedApkUrlForTask(taskId)
         if (apkUrl != null) {
             downloadAndInstall(taskId, apkUrl, artifactPath)
             return
         }
 
-        val artifactIdentity = ApkArtifactActionHandler.artifactIdentity(
-            taskId,
-            artifactUrl,
-            artifactPath
-        )
         val messageDownloadedFile = message.artifactDownloadedPath
             ?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -4857,17 +4887,22 @@ ${record.stackTrace}
     ): List<ChatMessage> {
         val timelinePage = extractTimelineEventPage(response, taskId)
         val timelineEvents = timelinePage.events
-        seedConversationMessages(taskId, response, timelineEvents)
+        val timeline = editableTaskTimeline(taskId)
+        val submittedPrompt = timelineEvents.lastOrNull { !it.submittedPrompt.isNullOrBlank() }?.submittedPrompt
+            ?: response.conversation_state?.takeIf { it.isJsonObject }
+                ?.asJsonObject?.let { firstString(it, "final_generation_prompt") }
+        if (timeline != null && ChatTimelineOrderPolicy.reconcile(
+                timeline = timeline,
+                serverMessages = timelineEvents.map { timelineEventToMessage(taskId, it) },
+                submittedPrompt = submittedPrompt
+            )) {
+            persistTaskChat(taskId)
+        }
         backfillTimelineEventTypes(taskId, timelineEvents)
         backfillTimelineAttachments(taskId, timelineEvents)
-        val seededTimeline = buildTaskTimeline(taskId)
-        val incomingMessages = when {
-            seededTimeline.isNotEmpty() ->
-                buildIncrementalMessages(taskId, response, seededTimeline, timelineEvents)
-                    .filter(::shouldKeepChatTimelineMessage)
-            else ->
-                emptyList()
-        }
+        val existingTimeline = buildTaskTimeline(taskId)
+        val incomingMessages = buildIncrementalMessages(taskId, response, existingTimeline, timelineEvents)
+            .filter(::shouldKeepChatTimelineMessage)
         incomingMessages.forEach { message ->
             appendTaskTimelineMessage(
                 taskId,
@@ -4875,7 +4910,9 @@ ${record.stackTrace}
                 allowDuplicateContent = !message.artifactTaskId.isNullOrBlank()
             )
         }
-        reconcileSubmittedPromptReviewMessage(taskId, response)
+        // Canonical events take precedence over fallbacks stamped when the response arrives.
+        seedConversationMessages(taskId, response, timelineEvents)
+        reconcileSubmittedPromptReviewMessage(taskId, response, submittedPrompt)
         appendStatusTransitionMessage(taskId, response)
         return buildTaskTimeline(taskId).also {
             timelinePage.nextCursor
@@ -5232,7 +5269,9 @@ ${record.stackTrace}
                 apkSizeBytes = firstLong(obj, "apk_size_bytes") ?: payload?.let { firstLong(it, "apk_size_bytes") },
                 appName = firstString(obj, "app_name") ?: payload?.let { firstString(it, "app_name") },
                 packageName = firstString(obj, "package_name") ?: payload?.let { firstString(it, "package_name") },
-                imagePreviews = timelineEventImagePreviews(taskId, obj)
+                imagePreviews = timelineEventImagePreviews(taskId, obj),
+                eventSequence = firstLong(obj, "event_sequence"),
+                submittedPrompt = firstString(obj, "submitted_prompt")
             ).takeIf { it.body.isNotBlank() || it.imagePreviews.isNotEmpty() }
         }
         return TimelineEventPage(
@@ -5331,6 +5370,9 @@ ${record.stackTrace}
             detail = event.detail.ifBlank { null },
             createdAt = event.createdAt.ifBlank { currentTimestampString() },
             eventType = event.eventType.ifBlank { null },
+            serverEventId = event.eventId.ifBlank { null },
+            serverEventSequence = event.eventSequence,
+            serverCreatedAt = event.createdAt.ifBlank { null },
             imagePreviewBase64 = event.imagePreviews.firstOrNull()?.base64,
             imagePreviewName = event.imagePreviews.firstOrNull()?.displayName,
             imagePreviews = event.imagePreviews,
@@ -5431,11 +5473,12 @@ ${record.stackTrace}
     ): List<ChatMessage> {
         val messages = mutableListOf<ChatMessage>()
         val existingMessageIds = existingTimeline.asSequence().map { it.id }.toHashSet()
+        val existingServerEventIds = existingTimeline.mapNotNull(ChatTimelineOrderPolicy::eventId).toHashSet()
         timelineEvents.forEach { event ->
             val message = timelineEventToMessage(taskId, event)
             if (
-                message.id !in existingMessageIds &&
-                messages.none { it.id == message.id || it.sameContentAs(message) }
+                message.id !in existingMessageIds && event.eventId !in existingServerEventIds &&
+                messages.none { it.id == message.id }
             ) {
                 messages += message
             }
@@ -5454,6 +5497,10 @@ ${record.stackTrace}
                     appName = taskDisplayName(artifactResponse.generated_app_name) ?: taskDisplayName(artifactResponse.app_name),
                     eventId = event.eventId,
                     createdAt = event.createdAt.ifBlank { message.createdAt ?: currentTimestampString() }
+                ).copy(
+                    serverEventId = event.eventId.ifBlank { null },
+                    serverEventSequence = event.eventSequence,
+                    serverCreatedAt = event.createdAt.ifBlank { null }
                 )
                 if (messages.none { it.id == artifact.id }) {
                     messages += artifact
@@ -5973,7 +6020,11 @@ ${record.stackTrace}
         refreshConfirmationActions(changedMessageIds)
     }
 
-    private fun reconcileSubmittedPromptReviewMessage(taskId: String, response: StatusResponse) {
+    private fun reconcileSubmittedPromptReviewMessage(
+        taskId: String,
+        response: StatusResponse,
+        submittedPrompt: String? = null
+    ) {
         if (isPromptReviewRenderMode(response)) return
         val conversationState = response.conversation_state
             ?.takeIf { it.isJsonObject }
@@ -5983,7 +6034,7 @@ ${record.stackTrace}
             ?.takeIf { it.isJsonPrimitive }
             ?.asBoolean == true
         if (awaitingPromptReview) return
-        val finalPrompt = firstString(conversationState, "final_generation_prompt")
+        val finalPrompt = (submittedPrompt ?: firstString(conversationState, "final_generation_prompt"))
             ?.trim()
             .orEmpty()
         if (finalPrompt.isBlank()) return
@@ -6659,13 +6710,7 @@ ${record.stackTrace}
             taskConversationMessages[normalizedTaskId]
                 .orEmpty()
                 .filter { shouldShowChatMessage(it) }
-                .mapIndexed { index, message -> index to message }
-                .sortedWith(
-                    compareBy<Pair<Int, ChatMessage>> { (_, message) ->
-                        parseMessageTimestamp(message.createdAt)?.time ?: Long.MAX_VALUE
-                    }.thenBy { (index, _) -> index }
-                )
-                .map { (_, message) -> message }
+                .let(ChatTimelineOrderPolicy::chronological)
                 .let(TaskProgressTimelinePolicy::keepLatestDuplicateArtifacts)
                 .filterVisibleDuplicateMessages()
                 .map { message ->
@@ -6780,6 +6825,7 @@ ${record.stackTrace}
         if (message.isLoading) return null
         val artifactKey = TaskProgressTimelinePolicy.artifactDedupeKey(message)
         if (artifactKey != null) return artifactKey
+        ChatTimelineOrderPolicy.eventId(message)?.let { return "event:$it" }
         if (isCancelledCompletionStatusMessage(message)) return "status:cancelled-complete"
         val imagePreviews = message.allImagePreviews()
         val normalizedBody = normalizeMessageTextForDedupe(message.body)
@@ -6814,6 +6860,9 @@ ${record.stackTrace}
 
     private fun shouldDropIncomingDuplicateMessage(existing: ChatMessage, incoming: ChatMessage): Boolean {
         if (incoming.isLoading) return false
+        val existingEventId = ChatTimelineOrderPolicy.eventId(existing)
+        val incomingEventId = ChatTimelineOrderPolicy.eventId(incoming)
+        if (existingEventId != null && incomingEventId != null && existingEventId != incomingEventId) return false
         if (PromptReviewMessagePolicy.areEquivalent(existing, incoming)) return true
         if (incoming.kind == MessageKind.USER) {
             return isLikelyUserPromptEcho(existing, incoming)
@@ -6859,6 +6908,10 @@ ${record.stackTrace}
         val normalizedTaskId = taskId.trim()
         if (normalizedTaskId.isBlank()) return
         val timeline = editableTaskTimeline(normalizedTaskId) ?: return
+        val incomingEventId = ChatTimelineOrderPolicy.eventId(message)
+        if (incomingEventId != null && message.artifactTaskId.isNullOrBlank() && timeline.any {
+                ChatTimelineOrderPolicy.eventId(it) == incomingEventId && it.artifactTaskId.isNullOrBlank()
+            }) return
         if (message.id.startsWith("timeline-") && timeline.any { it.id == message.id }) return
         val duplicateIndex = timeline.indexOfFirst { shouldDropIncomingDuplicateMessage(it, message) }
         if (duplicateIndex >= 0) {
@@ -6909,10 +6962,11 @@ ${record.stackTrace}
             persistTaskChat(normalizedTaskId)
             return
         }
-        if (!allowDuplicateContent && timelineContainsEquivalentClarificationMessage(timeline, message)) return
-        if (timeline.lastOrNull()?.sameContentAs(message) == true) return
+        val hasCanonicalIdentity = ChatTimelineOrderPolicy.eventId(message) != null
+        if (!hasCanonicalIdentity && !allowDuplicateContent && timelineContainsEquivalentClarificationMessage(timeline, message)) return
+        if (!hasCanonicalIdentity && timeline.lastOrNull()?.sameContentAs(message) == true) return
         val alreadyExists = timeline.any { it.sameContentAs(message) }
-        if (!allowDuplicateContent && alreadyExists) return
+        if (!hasCanonicalIdentity && !allowDuplicateContent && alreadyExists) return
         timeline += message.withUniqueId(normalizedTaskId, timeline.size)
         persistTaskChat(normalizedTaskId)
     }
@@ -7175,7 +7229,8 @@ ${record.stackTrace}
     }
 
     private fun ChatMessage.withUniqueId(taskId: String, position: Int): ChatMessage {
-        if (kind == MessageKind.USER || isLoading || !artifactTaskId.isNullOrBlank()) {
+        if (kind == MessageKind.USER || isLoading || !artifactTaskId.isNullOrBlank() ||
+            !serverEventId.isNullOrBlank() || id.startsWith("timeline-")) {
             return copy(createdAt = createdAt ?: currentTimestampString())
         }
         return copy(

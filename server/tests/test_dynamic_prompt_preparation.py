@@ -33,6 +33,7 @@ class DynamicPromptPreparationTests(unittest.TestCase):
             suggested_app_name="카페맵",
             primary_user_flow="현재 위치 주변 카페를 지도에서 확인한다.",
             core_features=["현재 위치 지도", "주변 카페 검색"],
+            prebuild_requirements=[{"id": "google_maps_platform", "provider_id": "google_maps_platform"}],
             secondary_scope_confirmed=True,
             storage_mode="none",
         )
@@ -109,6 +110,7 @@ class DynamicPromptPreparationTests(unittest.TestCase):
         decision = build_intent_decision(
             mode="build",
             task_id="maps-task",
+            prebuild_requirements=[{"id": "google_maps_platform", "provider_id": "google_maps_platform"}],
             existing_task=False,
             user_prompt="Google Maps와 Places API로 주변 카페를 보여주는 앱을 만들어줘",
             suggested_app_name="카페맵",
@@ -549,12 +551,13 @@ class DynamicPromptPreparationTests(unittest.TestCase):
                 "INTENT_AGENT_ENABLED": "1",
                 "OPENAI_API_KEY": "agent-test-key",
                 "APP_RUNTIME_OPENAI_API_KEY": "",
+                "OPENWEATHER_API_KEY": "",
             }
             agent_result = {
                 "mode": "build",
                 "request_scope": "new_app",
-                "app_name": "AI 상담",
-                "effective_user_prompt": "OpenAI API를 사용해 질문에 답하는 AI 상담 앱을 만든다.",
+                "app_name": "기상 안내",
+                "effective_user_prompt": "OpenWeather API로 실시간 기상 정보를 조회한다.",
                 "primary_user_flow": "질문을 입력하고 AI 답변을 확인한다.",
                 "target_users": [],
                 "key_screens": ["상담 화면"],
@@ -566,8 +569,9 @@ class DynamicPromptPreparationTests(unittest.TestCase):
                 "acceptance_criteria": ["실제 AI 답변이 표시되어야 한다."],
                 "prebuild_requirements": [
                     {
-                        "id": "openai",
-                        "title": "OpenAI API",
+                        "id": "weather",
+                        "provider_id": "openweather",
+                        "title": "OpenWeather API",
                         "type": "server_api_key",
                         "reason": "실제 AI 답변을 생성해야 합니다.",
                         "blocking": True,
@@ -579,7 +583,7 @@ class DynamicPromptPreparationTests(unittest.TestCase):
                 "questions": [],
                 "assistant_reply": "",
             }
-            secret = "sk-test_1234567890"
+            secret = "a" * 32
 
             def fake_workspace(_settings, task):
                 workspace = root / "workspaces" / str(task["task_id"])
@@ -604,7 +608,7 @@ class DynamicPromptPreparationTests(unittest.TestCase):
                         "/generate",
                         json={
                             "device_id": "credential-device",
-                            "prompt": "OpenAI API로 AI 상담 앱을 만들어줘",
+                            "prompt": "OpenWeather API로 기상 안내 앱을 만들어줘",
                         },
                     )
                     self.assertEqual(first.status_code, 200, first.text)
@@ -617,7 +621,7 @@ class DynamicPromptPreparationTests(unittest.TestCase):
                         json={
                             "task_id": task_id,
                             "device_id": "credential-device",
-                            "prompt": "sk-short",
+                            "prompt": "short-key",
                         },
                     )
                     self.assertEqual(invalid.status_code, 200, invalid.text)

@@ -9,14 +9,20 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 
 detect_local_ip() {
-  local ip
-  ip="$(ipconfig getifaddr en0 2>/dev/null || true)"
-  if [[ -n "$ip" ]]; then
-    printf '%s\n' "$ip"
-    return
+  local ip interface default_interface
+  default_interface="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)"
+  if command -v ipconfig >/dev/null 2>&1; then
+    for interface in "$default_interface" en0 en1; do
+      [[ -n "$interface" ]] || continue
+      ip="$(ipconfig getifaddr "$interface" 2>/dev/null || true)"
+      if [[ -n "$ip" && "$ip" != 127.* && "$ip" != 169.254.* ]]; then
+        printf '%s\n' "$ip"
+        return
+      fi
+    done
   fi
   if command -v ifconfig >/dev/null 2>&1; then
-    ifconfig | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}'
+    ifconfig | awk '/inet / && $2 !~ /^(127\.|169\.254\.)/ {print $2; exit}'
   fi
 }
 
@@ -82,6 +88,9 @@ PY
   fi
 
   cat <<'EOF'
+gpt-6.1-sol	GPT-6.1-Sol
+gpt-6-astra	GPT-6-Astra
+gpt-6-luna	GPT-6-Luna
 gpt-5.6-sol	GPT-5.6-Sol
 gpt-5.6-terra	GPT-5.6-Terra
 gpt-5.6-luna	GPT-5.6-Luna
@@ -225,7 +234,14 @@ export MOCK_CODEX="${MOCK_CODEX:-0}"
 export INTENT_AGENT_ENABLED="${INTENT_AGENT_ENABLED:-1}"
 export CODEX_DANGEROUS_BYPASS="${CODEX_DANGEROUS_BYPASS:-0}"
 export CODEX_SANDBOX_MODE="${CODEX_SANDBOX_MODE:-workspace-write}"
-export CODEX_MODEL="${CODEX_MODEL:-gpt-5.6-sol}"
+export CODEX_MODEL="${CODEX_MODEL:-gpt-6.1-sol}"
+export INTENT_AGENT_MODEL="${INTENT_AGENT_MODEL:-gpt-6.1-sol}"
+export INTENT_AGENT_REASONING_EFFORT="${INTENT_AGENT_REASONING_EFFORT:-low}"
+export INTENT_AGENT_TIMEOUT_SECONDS="${INTENT_AGENT_TIMEOUT_SECONDS:-60}"
+export INTENT_AGENT_MAX_RETRIES="${INTENT_AGENT_MAX_RETRIES:-1}"
+export INTENT_AGENT_TOTAL_TIMEOUT_SECONDS="${INTENT_AGENT_TOTAL_TIMEOUT_SECONDS:-110}"
+export APP_RUNTIME_MODEL="${APP_RUNTIME_MODEL:-gpt-6-luna}"
+export APP_RUNTIME_REASONING_EFFORT="${APP_RUNTIME_REASONING_EFFORT:-low}"
 export CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-default}"
 export CODEX_SERVICE_TIER="${CODEX_SERVICE_TIER:-default}"
 export CODEX_FAST_MODE="${CODEX_FAST_MODE:-0}"
@@ -264,8 +280,38 @@ if [[ ! -x "$VENV_DIR/bin/uvicorn" ]] || ! "$VENV_DIR/bin/python" -c "import PIL
   "$VENV_DIR/bin/pip" install -r "$SERVER_DIR/requirements.txt"
 fi
 
-if [[ "$MOCK_CODEX" != "1" && "$INTENT_AGENT_ENABLED" == "1" && -z "${OPENAI_API_KEY:-}" ]]; then
+if [[ "$MOCK_CODEX" != "1" && "$INTENT_AGENT_ENABLED" == "1" && -z "${OPENAI_API_KEY:-${APP_RUNTIME_OPENAI_API_KEY:-}}" ]]; then
   echo "Warning: OPENAI_API_KEY is not set. Intent/spec clarification may fail."
+fi
+
+if [[ "$MOCK_CODEX" != "1" ]]; then
+  # Fail before accepting user requests if a launcher/interpreter cannot run
+  # after a machine or OS change. Probe only versions, never server secrets.
+  (
+    cd "$SERVER_DIR"
+    "$VENV_DIR/bin/python" - <<'PY'
+import subprocess
+import sys
+import os
+from pathlib import Path
+from server_settings import build_subprocess_environment, infer_codex_cli_binary, load_settings
+
+settings = load_settings()
+environment = build_subprocess_environment()
+for name, command in (
+    ("Codex CLI", [infer_codex_cli_binary(settings.codex_command), "--version"]),
+    ("Java", [str(Path(os.environ["JAVA_HOME"]) / "bin" / "java") if os.environ.get("JAVA_HOME") else "java", "-version"]),
+):
+    try:
+        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"{name} 실행 환경을 확인해 주세요: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if result.returncode:
+        print(f"{name} 실행 환경을 확인해 주세요: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+PY
+  )
 fi
 
 echo "Starting VibeFactory local server"
@@ -276,6 +322,10 @@ echo "  WORKSPACES_ROOT=$WORKSPACES_ROOT"
 echo "  BUILD_CACHE_ROOT=$BUILD_CACHE_ROOT"
 echo "  GENERATED_APP_KEYSTORE_PATH=${GENERATED_APP_KEYSTORE_PATH:-not configured}"
 echo "  CODEX_MODEL=$CODEX_MODEL"
+echo "  INTENT_AGENT_MODEL=$INTENT_AGENT_MODEL"
+echo "  INTENT_AGENT_REASONING_EFFORT=$INTENT_AGENT_REASONING_EFFORT"
+echo "  APP_RUNTIME_MODEL=$APP_RUNTIME_MODEL"
+echo "  APP_RUNTIME_REASONING_EFFORT=$APP_RUNTIME_REASONING_EFFORT"
 echo "  CODEX_REASONING_EFFORT=$CODEX_REASONING_EFFORT"
 echo "  CODEX_FAST_MODE=$CODEX_FAST_MODE"
 echo "  CODEX_SERVICE_TIER=$CODEX_SERVICE_TIER"
